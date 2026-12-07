@@ -7,12 +7,17 @@
  * - 176 data cells x 2 bits/cell = 352 bits = 44 bytes/frame
  *
  * Frame layout (44 bytes before XOR whitening):
- *   [0]      : Magic nibble (0xA0) | sessionId (0x00..0x0F)
+ *   [0]      : Magic nibble (0xA0=text, 0xB0=image) | sessionId (0x00..0x0F)
  *   [1..2]   : frameIndex (uint16 BE, 0..totalFrames-1)
  *   [3..4]   : totalFrames (uint16 BE, 1..65535)
  *   [5]      : dataLength (uint8, 0..36)
  *   [6..41]  : payload (36 bytes, zero-padded after dataLength)
  *   [42..43] : CRC-16/CCITT-FALSE over bytes [0..41] (uint16 BE)
+ *
+ * Image envelope (assembled payload when magic == 0xB0):
+ *   [0]      : mimeCode (1=image/webp, 2=image/jpeg, 3=image/png)
+ *   [1..4]   : CRC-32 (uint32 BE) over raw image bytes
+ *   [5..]    : raw image bytes
  */
 (function (root) {
   'use strict';
@@ -24,7 +29,22 @@
   const CRC_BYTES = 2;
   const MAX_PAYLOAD_BYTES = FRAME_BYTES - HEADER_BYTES - CRC_BYTES; // 36
   const MAGIC_MASK = 0xf0;
-  const MAGIC_VALUE = 0xa0;
+  const MAGIC_TEXT = 0xa0;
+  const MAGIC_IMAGE = 0xb0;
+  const IMAGE_ENVELOPE_BYTES = 5; // 1B mimeCode + 4B CRC-32
+
+  const MIME_INFO_BY_CODE = {
+    1: { mimeType: 'image/webp', ext: 'webp', label: 'WebP' },
+    2: { mimeType: 'image/jpeg', ext: 'jpg', label: 'JPEG' },
+    3: { mimeType: 'image/png', ext: 'png', label: 'PNG' },
+  };
+
+  const MIME_CODE_BY_TYPE = {
+    'image/webp': 1,
+    'image/jpeg': 2,
+    'image/jpg': 2,
+    'image/png': 3,
+  };
 
   // 4 maximally separated RGB colors (regular tetrahedron in RGB cube)
   // All 4 have high max(R,G,B) so only the black finder rings are dark in V=max(R,G,B).
@@ -142,17 +162,36 @@
   }
 
   /**
-   * Encode UTF-8 text into an array of frames.
-   * Each frame contains: { index, total, sessionId, dataLength, rawBytes, symbols }
+   * Standard IEEE CRC-32 (used to verify complete assembled image payloads).
    */
-  function encodeTextToFrames(text, sessionId) {
-    const encoder = new TextEncoder();
-    const allBytes = encoder.encode(text);
+  const CRC32_TABLE = new Uint32Array(256);
+  (function initCrc32Table() {
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) {
+        c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      }
+      CRC32_TABLE[i] = c >>> 0;
+    }
+  })();
+
+  function crc32(bytes) {
+    let crc = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) {
+      crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  /**
+   * Shared encoder turning a byte buffer into 16x16 color-grid frames.
+   */
+  function encodeBytesToFrames(allBytes, magicValue, payloadType, sessionId) {
     const sid = (sessionId !== undefined ? sessionId : Math.floor(Math.random() * 16)) & 0x0f;
     const totalFrames = Math.max(1, Math.ceil(allBytes.length / MAX_PAYLOAD_BYTES));
 
     if (totalFrames > 65535) {
-      throw new Error('テキストが長すぎます（最大約2.3MBまで対応）');
+      throw new Error('データサイズが大きすぎます（最大約2.3MBまで対応）');
     }
 
     const frames = [];
@@ -162,7 +201,7 @@
       const dataLength = end - start;
 
       const raw = new Uint8Array(FRAME_BYTES);
-      raw[0] = MAGIC_VALUE | sid;
+      raw[0] = magicValue | sid;
       raw[1] = (frameIndex >> 8) & 0xff;
       raw[2] = frameIndex & 0xff;
       raw[3] = (totalFrames >> 8) & 0xff;
@@ -191,6 +230,7 @@
         index: frameIndex,
         total: totalFrames,
         sessionId: sid,
+        payloadType,
         dataLength,
         rawBytes: raw,
         symbols,
@@ -199,10 +239,45 @@
 
     return {
       sessionId: sid,
+      payloadType,
       totalBytes: allBytes.length,
       totalFrames,
       frames,
     };
+  }
+
+  /**
+   * Encode UTF-8 text into an array of frames.
+   */
+  function encodeTextToFrames(text, sessionId) {
+    const encoder = new TextEncoder();
+    const allBytes = encoder.encode(text);
+    return encodeBytesToFrames(allBytes, MAGIC_TEXT, 'text', sessionId);
+  }
+
+  /**
+   * Encode compressed image bytes into an array of frames with a 5-byte envelope
+   * (1B MIME code + 4B CRC-32).
+   */
+  function encodeImageToFrames(imageBytes, mimeType, sessionId) {
+    if (!imageBytes || imageBytes.length === 0) {
+      throw new Error('画像データが空です。');
+    }
+    const mimeCode = MIME_CODE_BY_TYPE[mimeType] || 2; // default JPEG
+    const checksum32 = crc32(imageBytes);
+
+    const envelope = new Uint8Array(IMAGE_ENVELOPE_BYTES + imageBytes.length);
+    envelope[0] = mimeCode;
+    envelope[1] = (checksum32 >>> 24) & 0xff;
+    envelope[2] = (checksum32 >>> 16) & 0xff;
+    envelope[3] = (checksum32 >>> 8) & 0xff;
+    envelope[4] = checksum32 & 0xff;
+    envelope.set(imageBytes, IMAGE_ENVELOPE_BYTES);
+
+    const encoded = encodeBytesToFrames(envelope, MAGIC_IMAGE, 'image', sessionId);
+    encoded.imageBytesLength = imageBytes.length;
+    encoded.mimeType = (MIME_INFO_BY_CODE[mimeCode] || MIME_INFO_BY_CODE[2]).mimeType;
+    return encoded;
   }
 
   /**
@@ -221,8 +296,13 @@
       raw[i] = masked ^ WHITENING_MASK[i];
     }
 
-    // 1. Validate magic nibble
-    if ((raw[0] & MAGIC_MASK) !== MAGIC_VALUE) return null;
+    // 1. Validate magic nibble (0xA0 = text, 0xB0 = image)
+    const magic = raw[0] & MAGIC_MASK;
+    let payloadType = null;
+    if (magic === MAGIC_TEXT) payloadType = 'text';
+    else if (magic === MAGIC_IMAGE) payloadType = 'image';
+    else return null;
+
     const sessionId = raw[0] & 0x0f;
 
     // 2. Validate header ranges
@@ -242,6 +322,7 @@
     const payload = raw.slice(HEADER_BYTES, HEADER_BYTES + dataLength);
     return {
       sessionId,
+      payloadType,
       frameIndex,
       totalFrames,
       dataLength,
@@ -251,9 +332,9 @@
   }
 
   /**
-   * Assemble complete ordered frame map into UTF-8 text.
+   * Assemble complete ordered frame map into a single Uint8Array.
    */
-  function assembleFramesToText(frameMap, totalFrames) {
+  function assembleFramesToBytes(frameMap, totalFrames) {
     let totalBytes = 0;
     for (let i = 0; i < totalFrames; i++) {
       const payload = frameMap.get(i);
@@ -268,11 +349,50 @@
       combined.set(payload, offset);
       offset += payload.length;
     }
+    return combined;
+  }
+
+  /**
+   * Assemble complete ordered frame map into UTF-8 text.
+   */
+  function assembleFramesToText(frameMap, totalFrames) {
+    const combined = assembleFramesToBytes(frameMap, totalFrames);
+    if (!combined) return null;
 
     const decoder = new TextDecoder('utf-8');
     return {
       text: decoder.decode(combined),
-      totalBytes,
+      totalBytes: combined.length,
+    };
+  }
+
+  /**
+   * Assemble complete ordered frame map into a CRC-32 verified image payload.
+   */
+  function assembleFramesToImage(frameMap, totalFrames) {
+    const combined = assembleFramesToBytes(frameMap, totalFrames);
+    if (!combined || combined.length <= IMAGE_ENVELOPE_BYTES) return null;
+
+    const mimeCode = combined[0];
+    const mimeInfo = MIME_INFO_BY_CODE[mimeCode];
+    if (!mimeInfo) return null;
+
+    const expectedCrc32 =
+      ((combined[1] << 24) | (combined[2] << 16) | (combined[3] << 8) | combined[4]) >>> 0;
+    const imageBytes = combined.slice(IMAGE_ENVELOPE_BYTES);
+    const actualCrc32 = crc32(imageBytes);
+
+    if (actualCrc32 !== expectedCrc32) {
+      return { error: 'crc_mismatch' };
+    }
+
+    return {
+      bytes: imageBytes,
+      mimeType: mimeInfo.mimeType,
+      ext: mimeInfo.ext,
+      label: mimeInfo.label,
+      totalBytes: imageBytes.length,
+      crc32: actualCrc32,
     };
   }
 
@@ -329,6 +449,7 @@
     HEADER_BYTES,
     CRC_BYTES,
     MAX_PAYLOAD_BYTES,
+    IMAGE_ENVELOPE_BYTES,
     PALETTE,
     FINDER_CENTERS,
     CALIBRATION_CELLS,
@@ -336,9 +457,13 @@
     isFinderRegion,
     getFinderColor,
     crc16,
+    crc32,
     encodeTextToFrames,
+    encodeImageToFrames,
     decodeSymbolsToFrame,
+    assembleFramesToBytes,
     assembleFramesToText,
+    assembleFramesToImage,
     renderFrameToCanvas,
   };
 

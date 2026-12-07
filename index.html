@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="description" content="カラーグリッドとスマホカメラを使って、ネットワーク無しにテキストデータを転送できるWebアプリ（Goma Beam）。">
+  <meta name="description" content="カラーグリッドとスマホカメラを使って、ネットワーク無しにテキストや画像を転送できるWebアプリ（Goma Beam）。">
   <meta name="theme-color" content="#F5F4F0">
   <title>Goma Beam — 光カラーグリッド転送</title>
   <link rel="stylesheet" href="style.css">
@@ -23,7 +23,7 @@
           <span class="bm-cell bm-w"></span>
         </div>
         <h1 class="home-title">Goma Beam</h1>
-        <p class="home-subtitle">カラーグリッドとカメラだけで、ネットワーク無しにテキストを転送します。</p>
+        <p class="home-subtitle">カラーグリッドとカメラだけで、ネットワーク無しにテキストや画像を転送します。</p>
       </header>
 
       <section class="home-actions" aria-label="モード選択">
@@ -39,7 +39,7 @@
           </span>
           <span class="mode-btn__body">
             <span class="mode-btn__title">送信</span>
-            <span class="mode-btn__desc">テキストを16×16カラーグリッドで画面に表示</span>
+            <span class="mode-btn__desc">テキスト・画像を16×16カラーグリッドで画面に表示</span>
           </span>
           <span class="mode-btn__arrow" aria-hidden="true">→</span>
         </button>
@@ -56,7 +56,7 @@
           </span>
           <span class="mode-btn__body">
             <span class="mode-btn__title">受信</span>
-            <span class="mode-btn__desc">背面カメラでカラーグリッドを読み取って復元</span>
+            <span class="mode-btn__desc">背面カメラでカラーグリッドを読み取って自動復元</span>
           </span>
           <span class="mode-btn__arrow" aria-hidden="true">→</span>
         </button>
@@ -65,7 +65,7 @@
       <footer class="home-steps" aria-label="使い方">
         <h2 class="home-steps__heading">使い方の流れ</h2>
         <ol class="step-list">
-          <li><strong>送信側スマホ</strong>でテキストを入力し「送信開始」を押す</li>
+          <li><strong>送信側スマホ</strong>でテキストまたは画像を選び「送信開始」を押す</li>
           <li>画面の明るさを上げて、カラーグリッドを表示したままにする</li>
           <li><strong>受信側スマホ</strong>のカメラで四隅の黒い枠が入るように映す</li>
         </ol>
@@ -82,7 +82,32 @@
 
       <!-- 入力フォーム（送信停止中に表示） -->
       <div id="send-setup-panel" class="panel">
-        <div class="field-group">
+        <!-- テキスト / 画像 モード切替 -->
+        <div class="segmented-tabs" role="tablist" aria-label="送信データの種類">
+          <button
+            id="tab-send-text"
+            type="button"
+            class="seg-tab seg-tab--active"
+            role="tab"
+            aria-selected="true"
+            aria-controls="send-mode-text"
+          >
+            テキスト
+          </button>
+          <button
+            id="tab-send-image"
+            type="button"
+            class="seg-tab"
+            role="tab"
+            aria-selected="false"
+            aria-controls="send-mode-image"
+          >
+            画像
+          </button>
+        </div>
+
+        <!-- テキスト入力エリア -->
+        <div id="send-mode-text" class="field-group" role="tabpanel" aria-labelledby="tab-send-text">
           <div class="field-header">
             <label for="send-text-input" class="field-label">送信するテキスト</label>
             <span id="send-meta-info" class="meta-counter">0 バイト / 0 フレーム</span>
@@ -95,6 +120,64 @@
             autocomplete="off"
             spellcheck="false"
           ></textarea>
+        </div>
+
+        <!-- 画像選択・圧縮設定エリア -->
+        <div id="send-mode-image" class="field-group" role="tabpanel" aria-labelledby="tab-send-image" hidden>
+          <input
+            id="send-image-input"
+            type="file"
+            accept="image/*"
+            class="visually-hidden"
+          >
+
+          <!-- 未選択時の選択ボタン -->
+          <label id="send-image-picker" for="send-image-input" class="image-picker">
+            <span class="image-picker__icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+                <circle cx="8.5" cy="9.5" r="1.5"></circle>
+                <path d="M21 15l-5-5L5 20"></path>
+              </svg>
+            </span>
+            <span class="image-picker__title">画像を選択する</span>
+            <span class="image-picker__hint">光転送しやすいサイズに自動リサイズ・圧縮します</span>
+          </label>
+
+          <!-- 選択後のプレビュー＆圧縮設定 -->
+          <div id="send-image-preview-card" class="image-preview-card" hidden>
+            <div class="image-preview-box">
+              <img id="send-image-preview" alt="送信する圧縮後の画像プレビュー">
+            </div>
+
+            <div class="image-meta-bar">
+              <span id="send-image-meta" class="meta-counter">圧縮中...</span>
+              <label for="send-image-input" class="link-btn">画像を変更</label>
+            </div>
+
+            <div class="preset-group" aria-label="画質・サイズ設定">
+              <span class="field-label">圧縮サイズ（転送時間とのバランス）</span>
+              <div class="preset-grid">
+                <button type="button" class="preset-btn" data-preset="fast">
+                  <span class="preset-btn__name">超軽量</span>
+                  <span class="preset-btn__spec">最大160px</span>
+                </button>
+                <button type="button" class="preset-btn preset-btn--active" data-preset="standard">
+                  <span class="preset-btn__name">標準</span>
+                  <span class="preset-btn__spec">最大240px</span>
+                </button>
+                <button type="button" class="preset-btn" data-preset="high">
+                  <span class="preset-btn__name">高精細</span>
+                  <span class="preset-btn__spec">最大360px</span>
+                </button>
+              </div>
+            </div>
+
+            <label class="checkbox-row">
+              <input id="send-image-grayscale" type="checkbox">
+              <span>白黒にしてさらに軽量化（転送時間を短縮）</span>
+            </label>
+          </div>
         </div>
 
         <div class="interval-control">
@@ -115,7 +198,7 @@
             >
             <button id="btn-interval-inc" type="button" class="step-btn" aria-label="間隔を50ms長くする">+50</button>
           </div>
-          <p class="field-hint">読み取りが不安定な場合は 400〜600 ms に遅くしてください。</p>
+          <p class="field-hint">安定して読み取れる環境なら 200〜250 ms にすると画像転送が速くなります。</p>
         </div>
 
         <p id="send-error-msg" class="inline-error" role="alert" hidden></p>
@@ -143,13 +226,20 @@
               <div id="send-frame-counter" class="hud-counter mono-value">1 / 1</div>
             </div>
             <div class="hud-right">
-              <span class="hud-label">転送データ</span>
+              <span id="send-type-label" class="hud-label">転送データ</span>
               <div id="send-byte-summary" class="hud-sub mono-value">0 B</div>
             </div>
           </div>
 
           <div class="progress-track" aria-hidden="true">
             <div id="send-progress-fill" class="progress-fill progress-fill--send"></div>
+          </div>
+
+          <!-- 複数フレーム時のスキップ操作（取りこぼし補完用） -->
+          <div id="send-seek-row" class="seek-row" hidden>
+            <button id="btn-seek-prev" type="button" class="step-btn step-btn--sm">◀ −10</button>
+            <span class="seek-hint">欠けたフレーム付近へ移動</span>
+            <button id="btn-seek-next" type="button" class="step-btn step-btn--sm">+10 ▶</button>
           </div>
 
           <!-- 送信中でも間隔をリアルタイム調整可能 -->
@@ -216,6 +306,8 @@
 
         <div id="receive-frame-map" class="frame-map" aria-label="受信済みフレーム一覧"></div>
 
+        <div id="receive-missing-row" class="missing-row mono-value" hidden></div>
+
         <div class="diag-row">
           <span id="receive-diag-text">背面カメラでカラーグリッドをスキャン中...</span>
         </div>
@@ -224,25 +316,45 @@
       <!-- 受信完了結果パネル -->
       <div id="receive-result-panel" class="panel result-panel" hidden>
         <div class="result-header">
-          <span class="state-badge state-badge--done">受信完了</span>
+          <span id="receive-result-badge" class="state-badge state-badge--done">受信完了</span>
           <span id="receive-result-meta" class="meta-counter mono-value"></span>
         </div>
 
-        <label for="received-text-output" class="field-label">受信したテキスト（CRC検証済み）</label>
-        <textarea
-          id="received-text-output"
-          class="text-input text-input--readonly"
-          rows="7"
-          readonly
-        ></textarea>
+        <!-- テキスト受信結果 -->
+        <div id="receive-result-text-box" class="result-body">
+          <label for="received-text-output" class="field-label">受信したテキスト（CRC検証済み）</label>
+          <textarea
+            id="received-text-output"
+            class="text-input text-input--readonly"
+            rows="7"
+            readonly
+          ></textarea>
 
-        <div class="result-actions">
-          <button id="btn-copy-text" type="button" class="primary-btn primary-btn--receive">
-            テキストをコピー
-          </button>
-          <button id="btn-save-file" type="button" class="secondary-btn">
-            ファイル保存
-          </button>
+          <div class="result-actions">
+            <button id="btn-copy-text" type="button" class="primary-btn primary-btn--receive">
+              テキストをコピー
+            </button>
+            <button id="btn-save-file" type="button" class="secondary-btn">
+              ファイル保存
+            </button>
+          </div>
+        </div>
+
+        <!-- 画像受信結果 -->
+        <div id="receive-result-image-box" class="result-body" hidden>
+          <span class="field-label">受信した画像（CRC-32検証済み）</span>
+          <div class="received-image-frame">
+            <img id="received-image-preview" alt="受信完了した画像">
+          </div>
+
+          <div id="receive-image-actions" class="result-actions">
+            <button id="btn-save-image" type="button" class="primary-btn primary-btn--receive">
+              画像を保存
+            </button>
+            <button id="btn-share-image" type="button" class="secondary-btn" hidden>
+              共有する
+            </button>
+          </div>
         </div>
 
         <button id="btn-receive-another" type="button" class="ghost-btn">
