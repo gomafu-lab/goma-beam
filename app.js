@@ -32,6 +32,7 @@
   const sendTextInput = document.getElementById('send-text-input');
   const sendMetaInfo = document.getElementById('send-meta-info');
   const sendImageInput = document.getElementById('send-image-input');
+  const sendImageChangeInput = document.getElementById('send-image-change-input');
   const sendImagePicker = document.getElementById('send-image-picker');
   const sendImagePreviewCard = document.getElementById('send-image-preview-card');
   const sendImagePreview = document.getElementById('send-image-preview');
@@ -1073,12 +1074,16 @@
     if (sendErrorMsg.hidden === false) showSendError('');
   });
 
-  sendImageInput.addEventListener('change', (e) => {
+  function handleImageFileChange(e) {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     selectedImageFile = file;
+    e.target.value = '';
     compressSelectedImage();
-  });
+  }
+
+  sendImageInput.addEventListener('change', handleImageFileChange);
+  sendImageChangeInput.addEventListener('change', handleImageFileChange);
 
   presetButtons.forEach((btn) => {
     btn.addEventListener('click', () => {

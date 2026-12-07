@@ -6,10 +6,10 @@
   <meta name="description" content="カラーグリッドとスマホカメラを使って、ネットワーク無しにテキストや画像を転送できるWebアプリ（Goma Beam）。">
   <meta name="theme-color" content="#F5F4F0">
   <title>Goma Beam — 光カラーグリッド転送</title>
-  <link rel="stylesheet" href="style.css">
-  <script defer src="protocol.js"></script>
-  <script defer src="vision.js"></script>
-  <script defer src="app.js"></script>
+  <link rel="stylesheet" href="style.css?v=20261207-2">
+  <script defer src="protocol.js?v=20261207-2"></script>
+  <script defer src="vision.js?v=20261207-2"></script>
+  <script defer src="app.js?v=20261207-2"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -124,15 +124,15 @@
 
         <!-- 画像選択・圧縮設定エリア -->
         <div id="send-mode-image" class="field-group" role="tabpanel" aria-labelledby="tab-send-image" hidden>
-          <input
-            id="send-image-input"
-            type="file"
-            accept="image/*"
-            class="visually-hidden"
-          >
-
-          <!-- 未選択時の選択ボタン -->
-          <label id="send-image-picker" for="send-image-input" class="image-picker">
+          <!-- 未選択時の選択ボタン（ネイティブfile inputを直接全面オーバーレイ） -->
+          <div id="send-image-picker" class="image-picker">
+            <input
+              id="send-image-input"
+              type="file"
+              accept="image/*"
+              class="file-overlay-input"
+              aria-label="送信する画像を選択"
+            >
             <span class="image-picker__icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="3" y="4" width="18" height="16" rx="2"></rect>
@@ -142,7 +142,7 @@
             </span>
             <span class="image-picker__title">画像を選択する</span>
             <span class="image-picker__hint">光転送しやすいサイズに自動リサイズ・圧縮します</span>
-          </label>
+          </div>
 
           <!-- 選択後のプレビュー＆圧縮設定 -->
           <div id="send-image-preview-card" class="image-preview-card" hidden>
@@ -152,7 +152,16 @@
 
             <div class="image-meta-bar">
               <span id="send-image-meta" class="meta-counter">圧縮中...</span>
-              <label for="send-image-input" class="link-btn">画像を変更</label>
+              <span class="link-btn">
+                画像を変更
+                <input
+                  id="send-image-change-input"
+                  type="file"
+                  accept="image/*"
+                  class="file-overlay-input"
+                  aria-label="別の画像を選択"
+                >
+              </span>
             </div>
 
             <div class="preset-group" aria-label="画質・サイズ設定">
