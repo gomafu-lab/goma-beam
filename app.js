@@ -37,6 +37,7 @@
   const sendImagePreviewCard = document.getElementById('send-image-preview-card');
   const sendImagePreview = document.getElementById('send-image-preview');
   const sendImageMeta = document.getElementById('send-image-meta');
+  const sendImageNote = document.getElementById('send-image-note');
   const sendImageGrayscale = document.getElementById('send-image-grayscale');
   const presetButtons = Array.from(document.querySelectorAll('.preset-btn'));
   const sendIntervalRange = document.getElementById('send-interval-range');
@@ -52,6 +53,7 @@
   const sendByteSummary = document.getElementById('send-byte-summary');
   const sendProgressFill = document.getElementById('send-progress-fill');
   const sendSeekRow = document.getElementById('send-seek-row');
+  const sendSeekRange = document.getElementById('send-seek-range');
   const btnSeekPrev = document.getElementById('btn-seek-prev');
   const btnSeekNext = document.getElementById('btn-seek-next');
   const sendLiveIntervalRange = document.getElementById('send-live-interval-range');
@@ -98,7 +100,8 @@
   const IMAGE_PRESETS = {
     fast: { maxDim: 160, quality: 0.45 },
     standard: { maxDim: 240, quality: 0.55 },
-    high: { maxDim: 360, quality: 0.65 },
+    high: { maxDim: 720, quality: 0.82 },
+    original: { original: true, quality: 0.92 },
   };
 
   // Sender state
@@ -116,13 +119,15 @@
   // Sender image state
   let selectedImageFile = null;
   let selectedPreset = 'standard';
-  let preparedImage = null; // { bytes, mimeType, label, width, height, totalFrames }
+  let preparedImage = null; // { bytes, mimeType, label, width, height, totalFrames, note }
   let sendPreviewObjectUrl = null;
   let compressJobId = 0;
 
   // Receiver state
   const ANALYSIS_MAX_DIM = 384; // Downsampled dimension for low mobile CPU usage
   const SCAN_MIN_INTERVAL_MS = 55; // ~18fps analysis ceiling
+  const BUCKET_MAP_THRESHOLD = 800;
+  const BUCKET_MAP_COUNT = 200;
   const analysisCanvas = document.createElement('canvas');
   const analysisCtx = analysisCanvas.getContext('2d', { willReadFrequently: true });
   const overlayCtx = cameraOverlay.getContext('2d');
@@ -135,6 +140,10 @@
   let activeTotalFrames = 0;
   let receivedFrames = new Map();
   let frameDotElements = [];
+  let frameMapBucketMode = false;
+  let bucketReceivedCounts = null;
+  let bucketTotals = null;
+  let lastHighlightedDotIdx = -1;
   let validReadCount = 0;
   let crcMissCount = 0;
   let isCompleted = false;
@@ -147,6 +156,9 @@
   // Helpers
   // =========================================================================
   function formatBytes(bytes) {
+    if (bytes >= 1024 * 1024) {
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
     if (bytes >= 1024) {
       return `${(bytes / 1024).toFixed(1)} KB`;
     }
@@ -157,8 +169,13 @@
     const sec = Math.max(1, Math.round((totalFrames * intervalMs) / 1000));
     if (sec < 60) return `約${sec}秒`;
     const min = Math.floor(sec / 60);
-    const rem = sec % 60;
-    return rem > 0 ? `約${min}分${rem}秒` : `約${min}分`;
+    const remSec = sec % 60;
+    if (min < 60) {
+      return remSec > 0 ? `約${min}分${remSec}秒` : `約${min}分`;
+    }
+    const hr = Math.floor(min / 60);
+    const remMin = min % 60;
+    return remMin > 0 ? `約${hr}時間${remMin}分` : `約${hr}時間`;
   }
 
   function makeTimestampName(ext) {
@@ -292,7 +309,13 @@
     const dur = formatDuration(preparedImage.totalFrames, sendIntervalMs);
     sendImageMeta.textContent =
       `${preparedImage.width}×${preparedImage.height} ${preparedImage.label} / ` +
-      `${formatBytes(preparedImage.bytes.length)} / ${preparedImage.totalFrames}枚（1周 ${dur}）`;
+      `${formatBytes(preparedImage.bytes.length)} / ${preparedImage.totalFrames.toLocaleString()}枚（1周 ${dur}）`;
+    if (preparedImage.note) {
+      sendImageNote.textContent = preparedImage.note;
+      sendImageNote.hidden = false;
+    } else {
+      sendImageNote.hidden = true;
+    }
   }
 
   function loadImageFromFile(file) {
@@ -317,6 +340,21 @@
     });
   }
 
+  async function encodeCanvasBestFormat(canvas, quality) {
+    let blob = await canvasToBlob(canvas, 'image/webp', quality);
+    if (!blob || blob.type !== 'image/webp') {
+      blob = await canvasToBlob(canvas, 'image/jpeg', quality);
+    }
+    return blob;
+  }
+
+  function getSupportedDirectMime(type) {
+    if (type === 'image/webp') return { mimeType: 'image/webp', label: 'WebP' };
+    if (type === 'image/jpeg' || type === 'image/jpg') return { mimeType: 'image/jpeg', label: 'JPEG' };
+    if (type === 'image/png') return { mimeType: 'image/png', label: 'PNG' };
+    return null;
+  }
+
   async function compressSelectedImage() {
     if (!selectedImageFile) return;
 
@@ -327,7 +365,8 @@
     preparedImage = null;
     sendImagePicker.hidden = true;
     sendImagePreviewCard.hidden = false;
-    sendImageMeta.textContent = '画像を最適化中...';
+    sendImageMeta.textContent = '画像を準備中...';
+    sendImageNote.hidden = true;
     showSendError('');
 
     try {
@@ -336,41 +375,90 @@
 
       const srcW = img.naturalWidth || img.width;
       const srcH = img.naturalHeight || img.height;
-      const scale = Math.min(1, preset.maxDim / Math.max(srcW, srcH));
-      const outW = Math.max(1, Math.round(srcW * scale));
-      const outH = Math.max(1, Math.round(srcH * scale));
 
-      const canvas = document.createElement('canvas');
-      canvas.width = outW;
-      canvas.height = outH;
-      const ctx = canvas.getContext('2d', { willReadFrequently: grayscale });
+      // Original mode: lossless passthrough when format is supported, color, and within 2.25MB protocol limit
+      const directMime = getSupportedDirectMime(selectedImageFile.type);
+      if (
+        preset.original &&
+        !grayscale &&
+        directMime &&
+        selectedImageFile.size > 0 &&
+        selectedImageFile.size <= Protocol.MAX_IMAGE_BYTES
+      ) {
+        const buf = await selectedImageFile.arrayBuffer();
+        if (jobId !== compressJobId) return;
 
-      // White background prevents dark transparency artifacts when encoding
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, outW, outH);
-      ctx.drawImage(img, 0, 0, outW, outH);
+        const bytes = new Uint8Array(buf);
+        const totalPayloadBytes = Protocol.IMAGE_ENVELOPE_BYTES + bytes.length;
+        const totalFrames = Math.max(1, Math.ceil(totalPayloadBytes / Protocol.MAX_PAYLOAD_BYTES));
 
-      if (grayscale) {
-        const imgData = ctx.getImageData(0, 0, outW, outH);
-        const d = imgData.data;
-        for (let i = 0; i < d.length; i += 4) {
-          const y = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
-          d[i] = y;
-          d[i + 1] = y;
-          d[i + 2] = y;
+        preparedImage = {
+          bytes,
+          mimeType: directMime.mimeType,
+          label: `${directMime.label}・原画`,
+          width: srcW,
+          height: srcH,
+          totalFrames,
+          note: '元ファイルをリサイズ・再圧縮せず無劣化のまま送信します。',
+        };
+
+        if (sendPreviewObjectUrl) URL.revokeObjectURL(sendPreviewObjectUrl);
+        sendPreviewObjectUrl = URL.createObjectURL(selectedImageFile);
+        sendImagePreview.src = sendPreviewObjectUrl;
+        updatePreparedImageMeta();
+        return;
+      }
+
+      // Render to Canvas (either scaled preset or high-res original auto-fit / grayscale)
+      let targetMaxDim = preset.original ? Math.max(srcW, srcH) : preset.maxDim;
+      if (preset.original && selectedImageFile.size > Protocol.MAX_IMAGE_BYTES) {
+        targetMaxDim = Math.min(targetMaxDim, 1600);
+      }
+
+      let blob = null;
+      let outW = srcW;
+      let outH = srcH;
+      const qualitySteps = preset.original ? [0.92, 0.84, 0.74, 0.62] : [preset.quality];
+
+      for (let attempt = 0; attempt < qualitySteps.length; attempt++) {
+        const q = qualitySteps[attempt];
+        const dimCap = attempt >= 2 ? Math.min(targetMaxDim, 1200) : targetMaxDim;
+        const scale = Math.min(1, dimCap / Math.max(srcW, srcH));
+        outW = Math.max(1, Math.round(srcW * scale));
+        outH = Math.max(1, Math.round(srcH * scale));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d', { willReadFrequently: grayscale });
+
+        // White background prevents dark transparency artifacts when encoding
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, outW, outH);
+        ctx.drawImage(img, 0, 0, outW, outH);
+
+        if (grayscale) {
+          const imgData = ctx.getImageData(0, 0, outW, outH);
+          const d = imgData.data;
+          for (let i = 0; i < d.length; i += 4) {
+            const y = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+            d[i] = y;
+            d[i + 1] = y;
+            d[i + 2] = y;
+          }
+          ctx.putImageData(imgData, 0, 0);
         }
-        ctx.putImageData(imgData, 0, 0);
-      }
 
-      // Prefer WebP for best compression on Android Chrome, fallback to JPEG
-      let blob = await canvasToBlob(canvas, 'image/webp', preset.quality);
-      if (!blob || blob.type !== 'image/webp') {
-        blob = await canvasToBlob(canvas, 'image/jpeg', preset.quality);
+        blob = await encodeCanvasBestFormat(canvas, q);
+        if (jobId !== compressJobId) return;
+        if (blob && blob.size <= Protocol.MAX_IMAGE_BYTES) break;
       }
-      if (jobId !== compressJobId) return;
 
       if (!blob || blob.size === 0) {
         throw new Error('画像の圧縮に失敗しました。');
+      }
+      if (blob.size > Protocol.MAX_IMAGE_BYTES) {
+        throw new Error('画像サイズが送信上限（約2.25MB）を超えています。「高画質」または「標準」をお選びください。');
       }
 
       const buf = await blob.arrayBuffer();
@@ -382,6 +470,13 @@
       const totalPayloadBytes = Protocol.IMAGE_ENVELOPE_BYTES + bytes.length;
       const totalFrames = Math.max(1, Math.ceil(totalPayloadBytes / Protocol.MAX_PAYLOAD_BYTES));
 
+      let note = '';
+      if (preset.original) {
+        note = grayscale
+          ? '元解像度のまま白黒高画質で変換しています。'
+          : '元ファイルが大きいため、プロトコル上限（2.25MB）内に収まるよう高画質最適化しました。';
+      }
+
       preparedImage = {
         bytes,
         mimeType,
@@ -389,6 +484,7 @@
         width: outW,
         height: outH,
         totalFrames,
+        note,
       };
 
       if (sendPreviewObjectUrl) {
@@ -424,13 +520,16 @@
 
   function renderCurrentSendFrame() {
     if (!isSending || !sendPayload) return;
-    const frame = sendPayload.frames[sendFrameIdx];
+    const frame = sendPayload.getFrame(sendFrameIdx);
     Protocol.renderFrameToCanvas(sendGridCanvas, frame);
 
     const displayIndex = sendFrameIdx + 1;
     const total = sendPayload.totalFrames;
-    sendFrameCounter.textContent = `${displayIndex} / ${total}`;
+    sendFrameCounter.textContent = `${displayIndex.toLocaleString()} / ${total.toLocaleString()}`;
     sendProgressFill.style.width = `${(displayIndex / total) * 100}%`;
+    if (!sendSeekRow.hidden) {
+      sendSeekRange.value = String(sendFrameIdx);
+    }
   }
 
   function scheduleNextSendTick() {
@@ -447,6 +546,14 @@
       renderCurrentSendFrame();
       scheduleNextSendTick();
     }, sendIntervalMs);
+  }
+
+  function jumpToSendFrame(index) {
+    if (!isSending || !sendPayload || sendPayload.totalFrames <= 1) return;
+    const total = sendPayload.totalFrames;
+    sendFrameIdx = Math.max(0, Math.min(total - 1, index));
+    renderCurrentSendFrame();
+    scheduleNextSendTick();
   }
 
   function seekSendFrame(delta) {
@@ -468,34 +575,41 @@
         return;
       }
       try {
-        sendPayload = Protocol.encodeTextToFrames(text);
+        sendPayload = Protocol.createTextStream(text);
       } catch (err) {
         showSendError(err.message || 'データのエンコードに失敗しました。');
         return;
       }
       sendTypeLabel.textContent = 'テキスト送信中';
-      sendByteSummary.textContent = `${formatBytes(sendPayload.totalBytes)}（${sendPayload.totalFrames}枚）`;
+      sendByteSummary.textContent = `${formatBytes(sendPayload.totalBytes)}（${sendPayload.totalFrames.toLocaleString()}枚）`;
     } else {
       if (!preparedImage) {
         showSendError('送信する画像を選択してください。');
         return;
       }
       try {
-        sendPayload = Protocol.encodeImageToFrames(preparedImage.bytes, preparedImage.mimeType);
+        sendPayload = Protocol.createImageStream(preparedImage.bytes, preparedImage.mimeType);
       } catch (err) {
         showSendError(err.message || '画像データのエンコードに失敗しました。');
         return;
       }
       sendTypeLabel.textContent = `画像送信中 (${preparedImage.label})`;
       sendByteSummary.textContent =
-        `${formatBytes(preparedImage.bytes.length)}（${sendPayload.totalFrames}枚）`;
+        `${formatBytes(preparedImage.bytes.length)}（${sendPayload.totalFrames.toLocaleString()}枚）`;
     }
 
     isSending = true;
     sendFrameIdx = 0;
     sendSetupPanel.hidden = true;
     sendActivePanel.hidden = false;
-    sendSeekRow.hidden = sendPayload.totalFrames <= 10;
+
+    const showSeek = sendPayload.totalFrames > 10;
+    sendSeekRow.hidden = !showSeek;
+    if (showSeek) {
+      sendSeekRange.min = '0';
+      sendSeekRange.max = String(sendPayload.totalFrames - 1);
+      sendSeekRange.value = '0';
+    }
 
     renderCurrentSendFrame();
     scheduleNextSendTick();
@@ -522,13 +636,57 @@
     receiveStateBadge.textContent = label;
   }
 
+  function frameToBucketIndex(frameIndex) {
+    return Math.min(
+      BUCKET_MAP_COUNT - 1,
+      Math.floor((frameIndex * BUCKET_MAP_COUNT) / activeTotalFrames)
+    );
+  }
+
+  function getDotClassForState(dotIdx) {
+    if (frameMapBucketMode) {
+      const got = bucketReceivedCounts[dotIdx];
+      const total = bucketTotals[dotIdx];
+      if (got >= total && total > 0) return 'frame-dot frame-dot--ok';
+      if (got > 0) return 'frame-dot frame-dot--partial';
+      return 'frame-dot';
+    }
+    return receivedFrames.has(dotIdx) ? 'frame-dot frame-dot--ok' : 'frame-dot';
+  }
+
   function rebuildFrameMap(totalFrames) {
     receiveFrameMap.innerHTML = '';
     receiveFrameMap.className = 'frame-map';
     frameDotElements = [];
-    if (totalFrames <= 0 || totalFrames > 800) {
+    lastHighlightedDotIdx = -1;
+    frameMapBucketMode = false;
+    bucketReceivedCounts = null;
+    bucketTotals = null;
+
+    if (totalFrames <= 0) return;
+
+    if (totalFrames > BUCKET_MAP_THRESHOLD) {
+      // High-frame-count mode (e.g. high-res / original image): 200 bucket tiles for O(1) 60fps UI
+      frameMapBucketMode = true;
+      bucketReceivedCounts = new Uint16Array(BUCKET_MAP_COUNT);
+      bucketTotals = new Uint16Array(BUCKET_MAP_COUNT);
+      for (let i = 0; i < totalFrames; i++) {
+        const b = Math.min(BUCKET_MAP_COUNT - 1, Math.floor((i * BUCKET_MAP_COUNT) / totalFrames));
+        bucketTotals[b]++;
+      }
+      receiveFrameMap.classList.add('frame-map--dense');
+
+      const frag = document.createDocumentFragment();
+      for (let b = 0; b < BUCKET_MAP_COUNT; b++) {
+        const dot = document.createElement('span');
+        dot.className = 'frame-dot';
+        frameDotElements.push(dot);
+        frag.appendChild(dot);
+      }
+      receiveFrameMap.appendChild(frag);
       return;
     }
+
     if (totalFrames > 300) {
       receiveFrameMap.classList.add('frame-map--ultra');
     } else if (totalFrames > 100) {
@@ -564,7 +722,7 @@
     }
   }
 
-  function updateReceiveProgressUI(justReceivedIdx) {
+  function updateReceiveProgressUI(justReceivedIdx, isNewFrame) {
     if (activeTotalFrames <= 0) {
       receiveProgressText.textContent = '0 / -- フレーム';
       receiveProgressFill.style.width = '0%';
@@ -574,19 +732,21 @@
 
     const got = receivedFrames.size;
     const pct = Math.round((got / activeTotalFrames) * 100);
-    receiveProgressText.textContent = `${got} / ${activeTotalFrames} フレーム (${pct}%)`;
+    receiveProgressText.textContent =
+      `${got.toLocaleString()} / ${activeTotalFrames.toLocaleString()} フレーム (${pct}%)`;
     receiveProgressFill.style.width = `${pct}%`;
 
-    if (frameDotElements.length === activeTotalFrames) {
-      for (let i = 0; i < frameDotElements.length; i++) {
-        const el = frameDotElements[i];
-        if (i === justReceivedIdx) {
-          el.className = 'frame-dot frame-dot--recent';
-        } else if (receivedFrames.has(i)) {
-          el.className = 'frame-dot frame-dot--ok';
-        } else {
-          el.className = 'frame-dot';
-        }
+    if (frameDotElements.length > 0 && justReceivedIdx >= 0) {
+      const dotIdx = frameMapBucketMode ? frameToBucketIndex(justReceivedIdx) : justReceivedIdx;
+      if (frameMapBucketMode && isNewFrame) {
+        bucketReceivedCounts[dotIdx]++;
+      }
+      if (lastHighlightedDotIdx >= 0 && lastHighlightedDotIdx < frameDotElements.length) {
+        frameDotElements[lastHighlightedDotIdx].className = getDotClassForState(lastHighlightedDotIdx);
+      }
+      if (dotIdx >= 0 && dotIdx < frameDotElements.length) {
+        frameDotElements[dotIdx].className = 'frame-dot frame-dot--recent';
+        lastHighlightedDotIdx = dotIdx;
       }
     }
 
@@ -599,6 +759,10 @@
     activeTotalFrames = 0;
     receivedFrames.clear();
     frameDotElements = [];
+    frameMapBucketMode = false;
+    bucketReceivedCounts = null;
+    bucketTotals = null;
+    lastHighlightedDotIdx = -1;
     validReadCount = 0;
     crcMissCount = 0;
     isCompleted = false;
@@ -802,13 +966,14 @@
       rebuildFrameMap(activeTotalFrames);
     }
 
-    if (!receivedFrames.has(frame.frameIndex)) {
+    const isNewFrame = !receivedFrames.has(frame.frameIndex);
+    if (isNewFrame) {
       receivedFrames.set(frame.frameIndex, frame.payload);
     }
 
     const receivingLabel = activePayloadType === 'image' ? '画像受信中' : 'テキスト受信中';
     setReceiveBadge('receiving', receivingLabel);
-    updateReceiveProgressUI(frame.frameIndex);
+    updateReceiveProgressUI(frame.frameIndex, isNewFrame);
 
     // Check completion
     if (receivedFrames.size === activeTotalFrames) {
@@ -819,7 +984,8 @@
         } else {
           // Extremely rare whole-image CRC-32 mismatch: clear and re-read cleanly
           receivedFrames.clear();
-          updateReceiveProgressUI(-1);
+          rebuildFrameMap(activeTotalFrames);
+          updateReceiveProgressUI(-1, false);
           receiveDiagText.textContent = '画像チェックサム不一致のため再受信しています...';
         }
       } else {
@@ -1113,6 +1279,7 @@
 
   btnSeekPrev.addEventListener('click', () => seekSendFrame(-10));
   btnSeekNext.addEventListener('click', () => seekSendFrame(10));
+  sendSeekRange.addEventListener('input', (e) => jumpToSendFrame(Number(e.target.value)));
 
   btnStartSend.addEventListener('click', startSending);
   btnStopSend.addEventListener('click', stopSending);

@@ -6,10 +6,10 @@
   <meta name="description" content="カラーグリッドとスマホカメラを使って、ネットワーク無しにテキストや画像を転送できるWebアプリ（Goma Beam）。">
   <meta name="theme-color" content="#F5F4F0">
   <title>Goma Beam — 光カラーグリッド転送</title>
-  <link rel="stylesheet" href="style.css?v=20261207-2">
-  <script defer src="protocol.js?v=20261207-2"></script>
-  <script defer src="vision.js?v=20261207-2"></script>
-  <script defer src="app.js?v=20261207-2"></script>
+  <link rel="stylesheet" href="style.css?v=20261207-3">
+  <script defer src="protocol.js?v=20261207-3"></script>
+  <script defer src="vision.js?v=20261207-3"></script>
+  <script defer src="app.js?v=20261207-3"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -165,21 +165,26 @@
             </div>
 
             <div class="preset-group" aria-label="画質・サイズ設定">
-              <span class="field-label">圧縮サイズ（転送時間とのバランス）</span>
+              <span class="field-label">画質・サイズ（転送時間とのバランス）</span>
               <div class="preset-grid">
                 <button type="button" class="preset-btn" data-preset="fast">
                   <span class="preset-btn__name">超軽量</span>
-                  <span class="preset-btn__spec">最大160px</span>
+                  <span class="preset-btn__spec">最大160px / 高速</span>
                 </button>
                 <button type="button" class="preset-btn preset-btn--active" data-preset="standard">
                   <span class="preset-btn__name">標準</span>
-                  <span class="preset-btn__spec">最大240px</span>
+                  <span class="preset-btn__spec">最大240px / 目安1分</span>
                 </button>
                 <button type="button" class="preset-btn" data-preset="high">
-                  <span class="preset-btn__name">高精細</span>
-                  <span class="preset-btn__spec">最大360px</span>
+                  <span class="preset-btn__name">高画質</span>
+                  <span class="preset-btn__spec">最大720px / くっきり</span>
+                </button>
+                <button type="button" class="preset-btn" data-preset="original">
+                  <span class="preset-btn__name">原画そのまま</span>
+                  <span class="preset-btn__spec">無劣化優先（時間長め）</span>
                 </button>
               </div>
+              <p id="send-image-note" class="field-hint" hidden></p>
             </div>
 
             <label class="checkbox-row">
@@ -244,11 +249,20 @@
             <div id="send-progress-fill" class="progress-fill progress-fill--send"></div>
           </div>
 
-          <!-- 複数フレーム時のスキップ操作（取りこぼし補完用） -->
+          <!-- 複数フレーム時のスキップ＆シーク操作（取りこぼし補完用） -->
           <div id="send-seek-row" class="seek-row" hidden>
-            <button id="btn-seek-prev" type="button" class="step-btn step-btn--sm">◀ −10</button>
-            <span class="seek-hint">欠けたフレーム付近へ移動</span>
-            <button id="btn-seek-next" type="button" class="step-btn step-btn--sm">+10 ▶</button>
+            <button id="btn-seek-prev" type="button" class="step-btn step-btn--sm" aria-label="10フレーム戻る">−10</button>
+            <input
+              id="send-seek-range"
+              class="range-slider"
+              type="range"
+              min="0"
+              max="0"
+              step="1"
+              value="0"
+              aria-label="再生フレーム位置を移動"
+            >
+            <button id="btn-seek-next" type="button" class="step-btn step-btn--sm" aria-label="10フレーム進む">+10</button>
           </div>
 
           <!-- 送信中でも間隔をリアルタイム調整可能 -->

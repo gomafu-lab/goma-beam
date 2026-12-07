@@ -183,58 +183,63 @@
     return (crc ^ 0xffffffff) >>> 0;
   }
 
+  const MAX_FRAMES = 65535;
+  const MAX_IMAGE_BYTES = MAX_FRAMES * MAX_PAYLOAD_BYTES - IMAGE_ENVELOPE_BYTES; // ~2.25 MB
+
   /**
-   * Shared encoder turning a byte buffer into 16x16 color-grid frames.
+   * Build a single encoded frame on demand (O(1) time & memory).
    */
-  function encodeBytesToFrames(allBytes, magicValue, payloadType, sessionId) {
+  function buildSingleFrame(allBytes, magicValue, payloadType, sid, totalFrames, frameIndex) {
+    const start = frameIndex * MAX_PAYLOAD_BYTES;
+    const end = Math.min(allBytes.length, start + MAX_PAYLOAD_BYTES);
+    const dataLength = end - start;
+
+    const raw = new Uint8Array(FRAME_BYTES);
+    raw[0] = magicValue | sid;
+    raw[1] = (frameIndex >> 8) & 0xff;
+    raw[2] = frameIndex & 0xff;
+    raw[3] = (totalFrames >> 8) & 0xff;
+    raw[4] = totalFrames & 0xff;
+    raw[5] = dataLength;
+
+    for (let i = 0; i < dataLength; i++) {
+      raw[HEADER_BYTES + i] = allBytes[start + i];
+    }
+
+    const checksum = crc16(raw, FRAME_BYTES - CRC_BYTES);
+    raw[FRAME_BYTES - 2] = (checksum >> 8) & 0xff;
+    raw[FRAME_BYTES - 1] = checksum & 0xff;
+
+    // Apply XOR whitening and unpack to 176 2-bit symbols
+    const symbols = new Uint8Array(DATA_CELLS.length);
+    for (let i = 0; i < FRAME_BYTES; i++) {
+      const masked = raw[i] ^ WHITENING_MASK[i];
+      symbols[i * 4 + 0] = (masked >> 6) & 3;
+      symbols[i * 4 + 1] = (masked >> 4) & 3;
+      symbols[i * 4 + 2] = (masked >> 2) & 3;
+      symbols[i * 4 + 3] = masked & 3;
+    }
+
+    return {
+      index: frameIndex,
+      total: totalFrames,
+      sessionId: sid,
+      payloadType,
+      dataLength,
+      rawBytes: raw,
+      symbols,
+    };
+  }
+
+  /**
+   * Create a lazy on-demand frame stream (ideal for multi-thousand-frame high-res images).
+   */
+  function createBytesStream(allBytes, magicValue, payloadType, sessionId) {
     const sid = (sessionId !== undefined ? sessionId : Math.floor(Math.random() * 16)) & 0x0f;
     const totalFrames = Math.max(1, Math.ceil(allBytes.length / MAX_PAYLOAD_BYTES));
 
-    if (totalFrames > 65535) {
-      throw new Error('データサイズが大きすぎます（最大約2.3MBまで対応）');
-    }
-
-    const frames = [];
-    for (let frameIndex = 0; frameIndex < totalFrames; frameIndex++) {
-      const start = frameIndex * MAX_PAYLOAD_BYTES;
-      const end = Math.min(allBytes.length, start + MAX_PAYLOAD_BYTES);
-      const dataLength = end - start;
-
-      const raw = new Uint8Array(FRAME_BYTES);
-      raw[0] = magicValue | sid;
-      raw[1] = (frameIndex >> 8) & 0xff;
-      raw[2] = frameIndex & 0xff;
-      raw[3] = (totalFrames >> 8) & 0xff;
-      raw[4] = totalFrames & 0xff;
-      raw[5] = dataLength;
-
-      for (let i = 0; i < dataLength; i++) {
-        raw[HEADER_BYTES + i] = allBytes[start + i];
-      }
-
-      const checksum = crc16(raw, FRAME_BYTES - CRC_BYTES);
-      raw[FRAME_BYTES - 2] = (checksum >> 8) & 0xff;
-      raw[FRAME_BYTES - 1] = checksum & 0xff;
-
-      // Apply XOR whitening and unpack to 176 2-bit symbols
-      const symbols = new Uint8Array(DATA_CELLS.length);
-      for (let i = 0; i < FRAME_BYTES; i++) {
-        const masked = raw[i] ^ WHITENING_MASK[i];
-        symbols[i * 4 + 0] = (masked >> 6) & 3;
-        symbols[i * 4 + 1] = (masked >> 4) & 3;
-        symbols[i * 4 + 2] = (masked >> 2) & 3;
-        symbols[i * 4 + 3] = masked & 3;
-      }
-
-      frames.push({
-        index: frameIndex,
-        total: totalFrames,
-        sessionId: sid,
-        payloadType,
-        dataLength,
-        rawBytes: raw,
-        symbols,
-      });
+    if (totalFrames > MAX_FRAMES) {
+      throw new Error('データサイズが大きすぎます（最大約2.25MBまで対応）');
     }
 
     return {
@@ -242,7 +247,63 @@
       payloadType,
       totalBytes: allBytes.length,
       totalFrames,
+      getFrame(frameIndex) {
+        return buildSingleFrame(allBytes, magicValue, payloadType, sid, totalFrames, frameIndex);
+      },
+    };
+  }
+
+  function buildImageEnvelope(imageBytes, mimeType) {
+    if (!imageBytes || imageBytes.length === 0) {
+      throw new Error('画像データが空です。');
+    }
+    const mimeCode = MIME_CODE_BY_TYPE[mimeType] || 2; // default JPEG
+    const checksum32 = crc32(imageBytes);
+
+    const envelope = new Uint8Array(IMAGE_ENVELOPE_BYTES + imageBytes.length);
+    envelope[0] = mimeCode;
+    envelope[1] = (checksum32 >>> 24) & 0xff;
+    envelope[2] = (checksum32 >>> 16) & 0xff;
+    envelope[3] = (checksum32 >>> 8) & 0xff;
+    envelope[4] = checksum32 & 0xff;
+    envelope.set(imageBytes, IMAGE_ENVELOPE_BYTES);
+
+    return {
+      envelope,
+      mimeType: (MIME_INFO_BY_CODE[mimeCode] || MIME_INFO_BY_CODE[2]).mimeType,
+    };
+  }
+
+  function createTextStream(text, sessionId) {
+    const encoder = new TextEncoder();
+    const allBytes = encoder.encode(text);
+    return createBytesStream(allBytes, MAGIC_TEXT, 'text', sessionId);
+  }
+
+  function createImageStream(imageBytes, mimeType, sessionId) {
+    const { envelope, mimeType: resolvedMime } = buildImageEnvelope(imageBytes, mimeType);
+    const stream = createBytesStream(envelope, MAGIC_IMAGE, 'image', sessionId);
+    stream.imageBytesLength = imageBytes.length;
+    stream.mimeType = resolvedMime;
+    return stream;
+  }
+
+  /**
+   * Shared encoder turning a byte buffer into an array of 16x16 color-grid frames.
+   */
+  function encodeBytesToFrames(allBytes, magicValue, payloadType, sessionId) {
+    const stream = createBytesStream(allBytes, magicValue, payloadType, sessionId);
+    const frames = new Array(stream.totalFrames);
+    for (let i = 0; i < stream.totalFrames; i++) {
+      frames[i] = stream.getFrame(i);
+    }
+    return {
+      sessionId: stream.sessionId,
+      payloadType: stream.payloadType,
+      totalBytes: stream.totalBytes,
+      totalFrames: stream.totalFrames,
       frames,
+      getFrame: stream.getFrame,
     };
   }
 
@@ -260,23 +321,10 @@
    * (1B MIME code + 4B CRC-32).
    */
   function encodeImageToFrames(imageBytes, mimeType, sessionId) {
-    if (!imageBytes || imageBytes.length === 0) {
-      throw new Error('画像データが空です。');
-    }
-    const mimeCode = MIME_CODE_BY_TYPE[mimeType] || 2; // default JPEG
-    const checksum32 = crc32(imageBytes);
-
-    const envelope = new Uint8Array(IMAGE_ENVELOPE_BYTES + imageBytes.length);
-    envelope[0] = mimeCode;
-    envelope[1] = (checksum32 >>> 24) & 0xff;
-    envelope[2] = (checksum32 >>> 16) & 0xff;
-    envelope[3] = (checksum32 >>> 8) & 0xff;
-    envelope[4] = checksum32 & 0xff;
-    envelope.set(imageBytes, IMAGE_ENVELOPE_BYTES);
-
+    const { envelope, mimeType: resolvedMime } = buildImageEnvelope(imageBytes, mimeType);
     const encoded = encodeBytesToFrames(envelope, MAGIC_IMAGE, 'image', sessionId);
     encoded.imageBytesLength = imageBytes.length;
-    encoded.mimeType = (MIME_INFO_BY_CODE[mimeCode] || MIME_INFO_BY_CODE[2]).mimeType;
+    encoded.mimeType = resolvedMime;
     return encoded;
   }
 
@@ -449,6 +497,8 @@
     HEADER_BYTES,
     CRC_BYTES,
     MAX_PAYLOAD_BYTES,
+    MAX_FRAMES,
+    MAX_IMAGE_BYTES,
     IMAGE_ENVELOPE_BYTES,
     PALETTE,
     FINDER_CENTERS,
@@ -458,6 +508,8 @@
     getFinderColor,
     crc16,
     crc32,
+    createTextStream,
+    createImageStream,
     encodeTextToFrames,
     encodeImageToFrames,
     decodeSymbolsToFrame,
