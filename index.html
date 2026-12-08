@@ -6,10 +6,10 @@
   <meta name="description" content="カラーグリッドとスマホカメラを使って、ネットワーク無しにテキストや画像を転送できるWebアプリ（Goma Beam）。">
   <meta name="theme-color" content="#F5F4F0">
   <title>Goma Beam — 光カラーグリッド転送</title>
-  <link rel="stylesheet" href="style.css?v=20261207-3">
-  <script defer src="protocol.js?v=20261207-3"></script>
-  <script defer src="vision.js?v=20261207-3"></script>
-  <script defer src="app.js?v=20261207-3"></script>
+  <link rel="stylesheet" href="style.css?v=20261208-4">
+  <script defer src="protocol.js?v=20261208-4"></script>
+  <script defer src="vision.js?v=20261208-4"></script>
+  <script defer src="app.js?v=20261208-4"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -39,7 +39,7 @@
           </span>
           <span class="mode-btn__body">
             <span class="mode-btn__title">送信</span>
-            <span class="mode-btn__desc">テキスト・画像を16×16カラーグリッドで画面に表示</span>
+            <span class="mode-btn__desc">テキスト・画像をカラーグリッドで画面に表示（高密度・8色・無圧縮対応）</span>
           </span>
           <span class="mode-btn__arrow" aria-hidden="true">→</span>
         </button>
@@ -56,7 +56,7 @@
           </span>
           <span class="mode-btn__body">
             <span class="mode-btn__title">受信</span>
-            <span class="mode-btn__desc">背面カメラでカラーグリッドを読み取って自動復元</span>
+            <span class="mode-btn__desc">背面カメラでグリッド密度・色数を自動判別して復元</span>
           </span>
           <span class="mode-btn__arrow" aria-hidden="true">→</span>
         </button>
@@ -67,7 +67,7 @@
         <ol class="step-list">
           <li><strong>送信側スマホ</strong>でテキストまたは画像を選び「送信開始」を押す</li>
           <li>画面の明るさを上げて、カラーグリッドを表示したままにする</li>
-          <li><strong>受信側スマホ</strong>のカメラで四隅の黒い枠が入るように映す</li>
+          <li><strong>受信側スマホ</strong>のカメラで四隅の黒い枠が入るように映す（密度・色数は自動検出）</li>
         </ol>
       </footer>
     </main>
@@ -141,17 +141,23 @@
               </svg>
             </span>
             <span class="image-picker__title">画像を選択する</span>
-            <span class="image-picker__hint">光転送しやすいサイズに自動リサイズ・圧縮します</span>
+            <span class="image-picker__hint">縮小圧縮モードと、一切加工しない「無圧縮」を選べます</span>
           </div>
 
           <!-- 選択後のプレビュー＆圧縮設定 -->
           <div id="send-image-preview-card" class="image-preview-card" hidden>
             <div class="image-preview-box">
-              <img id="send-image-preview" alt="送信する圧縮後の画像プレビュー">
+              <img id="send-image-preview" alt="送信する画像のプレビュー">
+              <p id="send-image-preview-fallback" class="preview-fallback" hidden>
+                プレビュー非対応形式ですが、元ファイルのバイト列をそのまま無圧縮で送信できます。
+              </p>
             </div>
 
             <div class="image-meta-bar">
-              <span id="send-image-meta" class="meta-counter">圧縮中...</span>
+              <div class="image-meta-stack">
+                <span id="send-image-meta" class="meta-counter">準備中...</span>
+                <span id="send-image-transfer-meta" class="meta-counter meta-counter--strong"></span>
+              </div>
               <span class="link-btn">
                 画像を変更
                 <input
@@ -164,55 +170,97 @@
               </span>
             </div>
 
-            <div class="preset-group" aria-label="画質・サイズ設定">
-              <span class="field-label">画質・サイズ（転送時間とのバランス）</span>
+            <div class="preset-group" aria-label="画質・圧縮設定">
+              <span class="field-label">画質・圧縮方式</span>
               <div class="preset-grid">
                 <button type="button" class="preset-btn" data-preset="fast">
                   <span class="preset-btn__name">超軽量</span>
-                  <span class="preset-btn__spec">最大160px / 高速</span>
+                  <span class="preset-btn__spec">縮小160px・強圧縮</span>
                 </button>
                 <button type="button" class="preset-btn preset-btn--active" data-preset="standard">
                   <span class="preset-btn__name">標準</span>
-                  <span class="preset-btn__spec">最大240px / 目安1分</span>
+                  <span class="preset-btn__spec">縮小240px・圧縮</span>
                 </button>
                 <button type="button" class="preset-btn" data-preset="high">
                   <span class="preset-btn__name">高画質</span>
-                  <span class="preset-btn__spec">最大720px / くっきり</span>
+                  <span class="preset-btn__spec">縮小720px・軽圧縮</span>
                 </button>
-                <button type="button" class="preset-btn" data-preset="original">
-                  <span class="preset-btn__name">原画そのまま</span>
-                  <span class="preset-btn__spec">無劣化優先（時間長め）</span>
+                <button type="button" class="preset-btn" data-preset="raw">
+                  <span class="preset-btn__name">無圧縮（元データ）</span>
+                  <span class="preset-btn__spec">無加工・元ファイルのまま</span>
                 </button>
               </div>
               <p id="send-image-note" class="field-hint" hidden></p>
             </div>
 
-            <label class="checkbox-row">
+            <label id="send-image-grayscale-row" class="checkbox-row">
               <input id="send-image-grayscale" type="checkbox">
-              <span>白黒にしてさらに軽量化（転送時間を短縮）</span>
+              <span id="send-image-grayscale-label">白黒にしてさらに軽量化（圧縮モードのみ）</span>
             </label>
           </div>
         </div>
 
-        <div class="interval-control">
+        <!-- 大容量・高速転送設定（グリッド密度・色数・フレーム間隔） -->
+        <div class="transfer-config">
           <div class="field-header">
-            <label for="send-interval-range" class="field-label">フレーム切替間隔</label>
-            <strong id="send-interval-label" class="mono-value">300 ms</strong>
+            <span class="field-label">転送モード（速度・大容量設定）</span>
+            <span id="send-speed-badge" class="speed-badge mono-value">110 B/秒</span>
           </div>
-          <div class="interval-row">
-            <button id="btn-interval-dec" type="button" class="step-btn" aria-label="間隔を50ms短くする">−50</button>
-            <input
-              id="send-interval-range"
-              class="range-slider"
-              type="range"
-              min="100"
-              max="1000"
-              step="50"
-              value="300"
-            >
-            <button id="btn-interval-inc" type="button" class="step-btn" aria-label="間隔を50ms長くする">+50</button>
+
+          <div class="option-block">
+            <span class="option-label">グリッド密度</span>
+            <div class="choice-row choice-row--3" role="group" aria-label="グリッド密度">
+              <button type="button" class="choice-btn choice-btn--active" data-grid-size="16">
+                <span class="choice-btn__main">16×16</span>
+                <span class="choice-btn__sub">安定・標準</span>
+              </button>
+              <button type="button" class="choice-btn" data-grid-size="24">
+                <span class="choice-btn__main">24×24</span>
+                <span class="choice-btn__sub">高速 約3.4倍</span>
+              </button>
+              <button type="button" class="choice-btn" data-grid-size="32">
+                <span class="choice-btn__main">32×32</span>
+                <span class="choice-btn__sub">大容量 約6.8倍</span>
+              </button>
+            </div>
           </div>
-          <p class="field-hint">安定して読み取れる環境なら 200〜250 ms にすると画像転送が速くなります。</p>
+
+          <div class="option-block">
+            <span class="option-label">色数（1マスあたりの情報量）</span>
+            <div class="choice-row choice-row--2" role="group" aria-label="色数">
+              <button type="button" class="choice-btn choice-btn--active" data-color-count="4">
+                <span class="choice-btn__main">4色 (2bit)</span>
+                <span class="choice-btn__sub">読み取り安定</span>
+              </button>
+              <button type="button" class="choice-btn" data-color-count="8">
+                <span class="choice-btn__main">8色 (3bit)</span>
+                <span class="choice-btn__sub">高速 約1.5倍</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="interval-control">
+            <div class="field-header">
+              <label for="send-interval-range" class="option-label">フレーム切替間隔</label>
+              <strong id="send-interval-label" class="mono-value">300 ms</strong>
+            </div>
+            <div class="interval-row">
+              <button id="btn-interval-dec" type="button" class="step-btn" aria-label="間隔を50ms短くする">−50</button>
+              <input
+                id="send-interval-range"
+                class="range-slider"
+                type="range"
+                min="100"
+                max="1000"
+                step="50"
+                value="300"
+              >
+              <button id="btn-interval-inc" type="button" class="step-btn" aria-label="間隔を50ms長くする">+50</button>
+            </div>
+            <p id="send-mode-hint" class="field-hint">
+              受信側はグリッド密度と色数を自動判別します。高密度・8色ほど近距離＆高輝度が有効です。
+            </p>
+          </div>
         </div>
 
         <p id="send-error-msg" class="inline-error" role="alert" hidden></p>
@@ -227,9 +275,9 @@
         <div class="grid-frame">
           <canvas
             id="send-grid-canvas"
-            width="400"
-            height="400"
-            aria-label="送信中の16×16カラーグリッド"
+            width="720"
+            height="720"
+            aria-label="送信中のカラーグリッド"
           ></canvas>
         </div>
 
@@ -332,7 +380,7 @@
         <div id="receive-missing-row" class="missing-row mono-value" hidden></div>
 
         <div class="diag-row">
-          <span id="receive-diag-text">背面カメラでカラーグリッドをスキャン中...</span>
+          <span id="receive-diag-text">背面カメラでカラーグリッドをスキャン中（16/24/32・4/8色 自動対応）</span>
         </div>
       </div>
 
@@ -363,11 +411,14 @@
           </div>
         </div>
 
-        <!-- 画像受信結果 -->
+        <!-- 画像・ファイル受信結果 -->
         <div id="receive-result-image-box" class="result-body" hidden>
-          <span class="field-label">受信した画像（CRC-32検証済み）</span>
+          <span id="received-file-heading" class="field-label">受信した画像（CRC-32検証済み）</span>
           <div class="received-image-frame">
             <img id="received-image-preview" alt="受信完了した画像">
+            <p id="received-image-fallback" class="preview-fallback" hidden>
+              この形式はブラウザのプレビューに非対応ですが、CRC-32検証済みのため元ファイルのまま保存できます。
+            </p>
           </div>
 
           <div id="receive-image-actions" class="result-actions">

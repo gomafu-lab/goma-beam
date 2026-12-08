@@ -1,5 +1,9 @@
 /**
- * Goma Beam — Application Controller (Top / Send [Text & Image] / Receive)
+ * Goma Beam — Application Controller
+ * Supports:
+ *  - Text & Image (Compressed presets + True 100% Lossless Raw File Passthrough)
+ *  - Multi-density grids (16x16, 24x24, 32x32) and multi-color modes (4 colors, 8 colors)
+ *  - Automatic density/color detection and real-time throughput display on Receiver
  */
 (function () {
   'use strict';
@@ -36,10 +40,18 @@
   const sendImagePicker = document.getElementById('send-image-picker');
   const sendImagePreviewCard = document.getElementById('send-image-preview-card');
   const sendImagePreview = document.getElementById('send-image-preview');
+  const sendImagePreviewFallback = document.getElementById('send-image-preview-fallback');
   const sendImageMeta = document.getElementById('send-image-meta');
+  const sendImageTransferMeta = document.getElementById('send-image-transfer-meta');
   const sendImageNote = document.getElementById('send-image-note');
+  const sendImageGrayscaleRow = document.getElementById('send-image-grayscale-row');
   const sendImageGrayscale = document.getElementById('send-image-grayscale');
+  const sendImageGrayscaleLabel = document.getElementById('send-image-grayscale-label');
   const presetButtons = Array.from(document.querySelectorAll('.preset-btn'));
+  const gridSizeButtons = Array.from(document.querySelectorAll('[data-grid-size]'));
+  const colorCountButtons = Array.from(document.querySelectorAll('[data-color-count]'));
+  const sendSpeedBadge = document.getElementById('send-speed-badge');
+  const sendModeHint = document.getElementById('send-mode-hint');
   const sendIntervalRange = document.getElementById('send-interval-range');
   const sendIntervalLabel = document.getElementById('send-interval-label');
   const btnIntervalDec = document.getElementById('btn-interval-dec');
@@ -86,7 +98,9 @@
   const btnCopyText = document.getElementById('btn-copy-text');
   const btnSaveFile = document.getElementById('btn-save-file');
   const receiveResultImageBox = document.getElementById('receive-result-image-box');
+  const receivedFileHeading = document.getElementById('received-file-heading');
   const receivedImagePreview = document.getElementById('received-image-preview');
+  const receivedImageFallback = document.getElementById('received-image-fallback');
   const receiveImageActions = document.getElementById('receive-image-actions');
   const btnSaveImage = document.getElementById('btn-save-image');
   const btnShareImage = document.getElementById('btn-share-image');
@@ -98,10 +112,10 @@
   let currentScreen = 'home';
 
   const IMAGE_PRESETS = {
-    fast: { maxDim: 160, quality: 0.45 },
-    standard: { maxDim: 240, quality: 0.55 },
-    high: { maxDim: 720, quality: 0.82 },
-    original: { original: true, quality: 0.92 },
+    fast: { maxDim: 160, quality: 0.45, label: '縮小160px・強圧縮' },
+    standard: { maxDim: 240, quality: 0.55, label: '縮小240px・圧縮' },
+    high: { maxDim: 720, quality: 0.82, label: '縮小720px・軽圧縮' },
+    raw: { raw: true, label: '無圧縮（元ファイルそのまま）' },
   };
 
   // Sender state
@@ -109,6 +123,8 @@
   const INTERVAL_MAX = 1000;
   const INTERVAL_STEP = 50;
   let sendMode = 'text'; // 'text' | 'image'
+  let sendGridSize = 16; // 16 | 24 | 32
+  let sendColorCount = 4; // 4 | 8
   let sendIntervalMs = 300;
   let isSending = false;
   let sendPayload = null;
@@ -119,13 +135,13 @@
   // Sender image state
   let selectedImageFile = null;
   let selectedPreset = 'standard';
-  let preparedImage = null; // { bytes, mimeType, label, width, height, totalFrames, note }
+  let preparedImage = null; // { bytes, mimeType, fileName, formatLabel, isRaw, origBytes, width, height }
   let sendPreviewObjectUrl = null;
   let compressJobId = 0;
 
   // Receiver state
-  const ANALYSIS_MAX_DIM = 384; // Downsampled dimension for low mobile CPU usage
-  const SCAN_MIN_INTERVAL_MS = 55; // ~18fps analysis ceiling
+  const ANALYSIS_MAX_DIM = 560; // Resolves 16x16, 24x24, and 32x32 cleanly on Android Chrome
+  const SCAN_MIN_INTERVAL_MS = 60; // ~16fps analysis ceiling
   const BUCKET_MAP_THRESHOLD = 800;
   const BUCKET_MAP_COUNT = 200;
   const analysisCanvas = document.createElement('canvas');
@@ -136,9 +152,14 @@
   let scanRafId = null;
   let lastScanTime = 0;
   let activeSessionId = null;
-  let activePayloadType = null; // 'text' | 'image'
+  let activePayloadType = null; // 'text' | 'file'
   let activeTotalFrames = 0;
+  let activeGridSize = null;
+  let activeColorCount = null;
+  let lockedHint = null; // { gridSize, colorCount, rotation }
   let receivedFrames = new Map();
+  let receivedUniqueBytes = 0;
+  let sessionStartTime = 0;
   let frameDotElements = [];
   let frameMapBucketMode = false;
   let bucketReceivedCounts = null;
@@ -148,7 +169,7 @@
   let crcMissCount = 0;
   let isCompleted = false;
   let completedText = '';
-  let completedImage = null; // { blob, mimeType, ext, label, totalBytes }
+  let completedFile = null; // { blob, mimeType, fileName, totalBytes }
   let receivedImageObjectUrl = null;
   let lastLockTimestamp = 0;
 
@@ -163,6 +184,13 @@
       return `${(bytes / 1024).toFixed(1)} KB`;
     }
     return `${bytes} B`;
+  }
+
+  function formatSpeed(bytesPerSec) {
+    if (bytesPerSec >= 1024) {
+      return `${(bytesPerSec / 1024).toFixed(2)} KB/秒`;
+    }
+    return `${Math.round(bytesPerSec)} B/秒`;
   }
 
   function formatDuration(totalFrames, intervalMs) {
@@ -185,6 +213,11 @@
       `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-` +
       `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
     return `goma-beam-${stamp}.${ext}`;
+  }
+
+  function buildCompressedFileName(originalName, ext) {
+    const base = (originalName || 'image').replace(/\.[^.]+$/, '').slice(0, 60);
+    return `${base}-${selectedPreset}.${ext}`;
   }
 
   function revokeReceivedImageUrl() {
@@ -217,6 +250,7 @@
     window.scrollTo(0, 0);
 
     if (name === 'send') {
+      updateTransferSpeedUI();
       updateSendMeta();
       updatePreparedImageMeta();
     } else if (name === 'receive') {
@@ -226,7 +260,7 @@
   }
 
   // =========================================================================
-  // Wake Lock API (Sender Screen Sleep Prevention)
+  // Wake Lock API
   // =========================================================================
   async function requestWakeLock() {
     if (!('wakeLock' in navigator) || !navigator.wakeLock) {
@@ -275,9 +309,51 @@
   });
 
   // =========================================================================
-  // Sender Controller (Text & Image)
+  // Sender Controller (Text & Image + Multi-Density / Multi-Color)
   // =========================================================================
   const textEncoder = new TextEncoder();
+
+  function getCurrentSpec() {
+    return Protocol.getGridSpec(sendGridSize, sendColorCount);
+  }
+
+  function updateTransferSpeedUI() {
+    const spec = getCurrentSpec();
+    const bytesPerSec = (spec.maxPayloadBytes * 1000) / sendIntervalMs;
+    const kbps = ((bytesPerSec * 8) / 1000).toFixed(1);
+    sendSpeedBadge.textContent = `理論 ${formatSpeed(bytesPerSec)} (${kbps} kbps)`;
+
+    if (sendGridSize === 32 || sendColorCount === 8) {
+      sendModeHint.textContent =
+        `${sendGridSize}×${sendGridSize}・${sendColorCount}色（${spec.maxPayloadBytes}B/枚）: 高速転送モードです。スマホを近づけ、画面輝度を最大＆反射を避けて映してください。`;
+    } else if (sendGridSize === 24) {
+      sendModeHint.textContent =
+        `24×24・4色（${spec.maxPayloadBytes}B/枚）: 速度と読み取りやすさのバランスが良いおすすめ設定です。`;
+    } else {
+      sendModeHint.textContent =
+        `16×16・4色（${spec.maxPayloadBytes}B/枚）: 最も読み取りやすい標準モードです。受信側は設定不要で自動認識します。`;
+    }
+  }
+
+  function setSendGridSize(size) {
+    sendGridSize = size;
+    gridSizeButtons.forEach((btn) =>
+      btn.classList.toggle('choice-btn--active', Number(btn.dataset.gridSize) === size)
+    );
+    updateTransferSpeedUI();
+    updateSendMeta();
+    updatePreparedImageMeta();
+  }
+
+  function setSendColorCount(colors) {
+    sendColorCount = colors;
+    colorCountButtons.forEach((btn) =>
+      btn.classList.toggle('choice-btn--active', Number(btn.dataset.colorCount) === colors)
+    );
+    updateTransferSpeedUI();
+    updateSendMeta();
+    updatePreparedImageMeta();
+  }
 
   function setSendMode(mode) {
     sendMode = mode === 'image' ? 'image' : 'text';
@@ -299,22 +375,62 @@
       sendMetaInfo.textContent = '0 バイト / 0 フレーム';
       return;
     }
+    const spec = getCurrentSpec();
     const byteLen = textEncoder.encode(text).length;
-    const frames = Math.max(1, Math.ceil(byteLen / Protocol.MAX_PAYLOAD_BYTES));
-    sendMetaInfo.textContent = `${byteLen.toLocaleString()} バイト / ${frames} フレーム`;
+    const frames = Math.max(1, Math.ceil(byteLen / spec.maxPayloadBytes));
+    sendMetaInfo.textContent = `${byteLen.toLocaleString()} バイト / ${frames.toLocaleString()} フレーム`;
+  }
+
+  function updateGrayscaleOptionState() {
+    const isRaw = selectedPreset === 'raw';
+    sendImageGrayscale.disabled = isRaw;
+    sendImageGrayscaleRow.classList.toggle('checkbox-row--disabled', isRaw);
+    sendImageGrayscaleLabel.textContent = isRaw
+      ? '無圧縮モードでは白黒変換・再圧縮を行いません'
+      : '白黒にしてさらに軽量化（圧縮モードのみ）';
   }
 
   function updatePreparedImageMeta() {
     if (!preparedImage) return;
-    const dur = formatDuration(preparedImage.totalFrames, sendIntervalMs);
-    sendImageMeta.textContent =
-      `${preparedImage.width}×${preparedImage.height} ${preparedImage.label} / ` +
-      `${formatBytes(preparedImage.bytes.length)} / ${preparedImage.totalFrames.toLocaleString()}枚（1周 ${dur}）`;
-    if (preparedImage.note) {
-      sendImageNote.textContent = preparedImage.note;
+    const spec = getCurrentSpec();
+    const overhead = Protocol.estimateFileEnvelopeOverhead(
+      preparedImage.mimeType,
+      preparedImage.fileName
+    );
+    const totalPayloadBytes = overhead + preparedImage.bytes.length;
+    const totalFrames = Math.max(1, Math.ceil(totalPayloadBytes / spec.maxPayloadBytes));
+    const dur = formatDuration(totalFrames, sendIntervalMs);
+
+    const dims = preparedImage.width && preparedImage.height
+      ? `${preparedImage.width}×${preparedImage.height} `
+      : '';
+
+    if (preparedImage.isRaw) {
+      sendImageMeta.textContent =
+        `無圧縮（元ファイルそのまま・加工なし）: ${formatBytes(preparedImage.bytes.length)} (${dims}${preparedImage.mimeType})`;
+    } else {
+      sendImageMeta.textContent =
+        `元 ${formatBytes(preparedImage.origBytes)} → 圧縮後 ${formatBytes(preparedImage.bytes.length)} (${dims}${preparedImage.formatLabel}・縮小/圧縮あり)`;
+    }
+
+    sendImageTransferMeta.textContent =
+      `${totalFrames.toLocaleString()} フレーム（${sendGridSize}×${sendGridSize}・${sendColorCount}色 / 1周 ${dur}）`;
+
+    if (preparedImage.isRaw && (sendGridSize === 16 || sendColorCount === 4) && preparedImage.bytes.length >= 100 * 1024) {
+      const fastSpec = Protocol.getGridSpec(32, 8);
+      const fastFrames = Math.max(1, Math.ceil(totalPayloadBytes / fastSpec.maxPayloadBytes));
+      const fastDur = formatDuration(fastFrames, 200);
+      sendImageNote.textContent =
+        `元ファイルを一切圧縮せずそのまま送ります。下の転送モードを「32×32・8色・200ms」にすると 1周 ${fastDur} まで短縮できます。`;
+      sendImageNote.hidden = false;
+    } else if (preparedImage.isRaw) {
+      sendImageNote.textContent =
+        '元ファイルの生バイナリを1バイトも変更せずそのまま送信します（受信側も元ファイル名・元形式のまま保存可能）。';
       sendImageNote.hidden = false;
     } else {
-      sendImageNote.hidden = true;
+      sendImageNote.textContent =
+        '※このプリセットはリサイズ＋非可逆圧縮を行います。元画質のまま送る場合は「無圧縮（元データ）」を選んでください。';
+      sendImageNote.hidden = false;
     }
   }
 
@@ -328,7 +444,7 @@
       };
       img.onerror = () => {
         URL.revokeObjectURL(url);
-        reject(new Error('画像を読み込めませんでした。別の画像をお試しください。'));
+        reject(new Error('このブラウザでは画像プレビューをデコードできませんでした。'));
       };
       img.src = url;
     });
@@ -348,150 +464,140 @@
     return blob;
   }
 
-  function getSupportedDirectMime(type) {
-    if (type === 'image/webp') return { mimeType: 'image/webp', label: 'WebP' };
-    if (type === 'image/jpeg' || type === 'image/jpg') return { mimeType: 'image/jpeg', label: 'JPEG' };
-    if (type === 'image/png') return { mimeType: 'image/png', label: 'PNG' };
-    return null;
-  }
-
   async function compressSelectedImage() {
     if (!selectedImageFile) return;
 
     const jobId = ++compressJobId;
     const preset = IMAGE_PRESETS[selectedPreset] || IMAGE_PRESETS.standard;
     const grayscale = sendImageGrayscale.checked;
+    updateGrayscaleOptionState();
 
     preparedImage = null;
     sendImagePicker.hidden = true;
     sendImagePreviewCard.hidden = false;
-    sendImageMeta.textContent = '画像を準備中...';
+    sendImagePreview.hidden = false;
+    sendImagePreviewFallback.hidden = true;
+    sendImageMeta.textContent = '画像を読み込み中...';
+    sendImageTransferMeta.textContent = '';
     sendImageNote.hidden = true;
     showSendError('');
 
     try {
+      // ===== 1. True Lossless Raw Mode (0% modification, never re-compresses!) =====
+      if (preset.raw) {
+        const buf = await selectedImageFile.arrayBuffer();
+        if (jobId !== compressJobId) return;
+
+        const bytes = new Uint8Array(buf);
+        if (bytes.length === 0) {
+          throw new Error('選択されたファイルが空です。');
+        }
+
+        // Try reading pixel dimensions for display only (non-fatal if HEIC/RAW etc.)
+        let width = 0;
+        let height = 0;
+        let previewable = true;
+        try {
+          const img = await loadImageFromFile(selectedImageFile);
+          if (jobId !== compressJobId) return;
+          width = img.naturalWidth || img.width;
+          height = img.naturalHeight || img.height;
+        } catch (_err) {
+          previewable = false;
+        }
+
+        const mimeType = selectedImageFile.type || 'application/octet-stream';
+        const fileName = selectedImageFile.name || makeTimestampName('bin');
+
+        preparedImage = {
+          bytes,
+          mimeType,
+          fileName,
+          formatLabel: mimeType,
+          isRaw: true,
+          origBytes: selectedImageFile.size,
+          width,
+          height,
+        };
+
+        if (sendPreviewObjectUrl) URL.revokeObjectURL(sendPreviewObjectUrl);
+        if (previewable) {
+          sendPreviewObjectUrl = URL.createObjectURL(selectedImageFile);
+          sendImagePreview.src = sendPreviewObjectUrl;
+          sendImagePreview.hidden = false;
+          sendImagePreviewFallback.hidden = true;
+        } else {
+          sendImagePreview.removeAttribute('src');
+          sendImagePreview.hidden = true;
+          sendImagePreviewFallback.hidden = false;
+        }
+
+        updatePreparedImageMeta();
+        return;
+      }
+
+      // ===== 2. Compressed Preset Mode (Explicit Resize + WebP/JPEG Compression) =====
       const img = await loadImageFromFile(selectedImageFile);
       if (jobId !== compressJobId) return;
 
       const srcW = img.naturalWidth || img.width;
       const srcH = img.naturalHeight || img.height;
+      const scale = Math.min(1, preset.maxDim / Math.max(srcW, srcH));
+      const outW = Math.max(1, Math.round(srcW * scale));
+      const outH = Math.max(1, Math.round(srcH * scale));
 
-      // Original mode: lossless passthrough when format is supported, color, and within 2.25MB protocol limit
-      const directMime = getSupportedDirectMime(selectedImageFile.type);
-      if (
-        preset.original &&
-        !grayscale &&
-        directMime &&
-        selectedImageFile.size > 0 &&
-        selectedImageFile.size <= Protocol.MAX_IMAGE_BYTES
-      ) {
-        const buf = await selectedImageFile.arrayBuffer();
-        if (jobId !== compressJobId) return;
+      const canvas = document.createElement('canvas');
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx = canvas.getContext('2d', { willReadFrequently: grayscale });
 
-        const bytes = new Uint8Array(buf);
-        const totalPayloadBytes = Protocol.IMAGE_ENVELOPE_BYTES + bytes.length;
-        const totalFrames = Math.max(1, Math.ceil(totalPayloadBytes / Protocol.MAX_PAYLOAD_BYTES));
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, outW, outH);
+      ctx.drawImage(img, 0, 0, outW, outH);
 
-        preparedImage = {
-          bytes,
-          mimeType: directMime.mimeType,
-          label: `${directMime.label}・原画`,
-          width: srcW,
-          height: srcH,
-          totalFrames,
-          note: '元ファイルをリサイズ・再圧縮せず無劣化のまま送信します。',
-        };
-
-        if (sendPreviewObjectUrl) URL.revokeObjectURL(sendPreviewObjectUrl);
-        sendPreviewObjectUrl = URL.createObjectURL(selectedImageFile);
-        sendImagePreview.src = sendPreviewObjectUrl;
-        updatePreparedImageMeta();
-        return;
-      }
-
-      // Render to Canvas (either scaled preset or high-res original auto-fit / grayscale)
-      let targetMaxDim = preset.original ? Math.max(srcW, srcH) : preset.maxDim;
-      if (preset.original && selectedImageFile.size > Protocol.MAX_IMAGE_BYTES) {
-        targetMaxDim = Math.min(targetMaxDim, 1600);
-      }
-
-      let blob = null;
-      let outW = srcW;
-      let outH = srcH;
-      const qualitySteps = preset.original ? [0.92, 0.84, 0.74, 0.62] : [preset.quality];
-
-      for (let attempt = 0; attempt < qualitySteps.length; attempt++) {
-        const q = qualitySteps[attempt];
-        const dimCap = attempt >= 2 ? Math.min(targetMaxDim, 1200) : targetMaxDim;
-        const scale = Math.min(1, dimCap / Math.max(srcW, srcH));
-        outW = Math.max(1, Math.round(srcW * scale));
-        outH = Math.max(1, Math.round(srcH * scale));
-
-        const canvas = document.createElement('canvas');
-        canvas.width = outW;
-        canvas.height = outH;
-        const ctx = canvas.getContext('2d', { willReadFrequently: grayscale });
-
-        // White background prevents dark transparency artifacts when encoding
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, outW, outH);
-        ctx.drawImage(img, 0, 0, outW, outH);
-
-        if (grayscale) {
-          const imgData = ctx.getImageData(0, 0, outW, outH);
-          const d = imgData.data;
-          for (let i = 0; i < d.length; i += 4) {
-            const y = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
-            d[i] = y;
-            d[i + 1] = y;
-            d[i + 2] = y;
-          }
-          ctx.putImageData(imgData, 0, 0);
+      if (grayscale) {
+        const imgData = ctx.getImageData(0, 0, outW, outH);
+        const d = imgData.data;
+        for (let i = 0; i < d.length; i += 4) {
+          const y = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+          d[i] = y;
+          d[i + 1] = y;
+          d[i + 2] = y;
         }
-
-        blob = await encodeCanvasBestFormat(canvas, q);
-        if (jobId !== compressJobId) return;
-        if (blob && blob.size <= Protocol.MAX_IMAGE_BYTES) break;
+        ctx.putImageData(imgData, 0, 0);
       }
 
+      const blob = await encodeCanvasBestFormat(canvas, preset.quality);
+      if (jobId !== compressJobId) return;
       if (!blob || blob.size === 0) {
         throw new Error('画像の圧縮に失敗しました。');
-      }
-      if (blob.size > Protocol.MAX_IMAGE_BYTES) {
-        throw new Error('画像サイズが送信上限（約2.25MB）を超えています。「高画質」または「標準」をお選びください。');
       }
 
       const buf = await blob.arrayBuffer();
       if (jobId !== compressJobId) return;
 
       const bytes = new Uint8Array(buf);
-      const mimeType = blob.type === 'image/webp' ? 'image/webp' : 'image/jpeg';
-      const label = mimeType === 'image/webp' ? 'WebP' : 'JPEG';
-      const totalPayloadBytes = Protocol.IMAGE_ENVELOPE_BYTES + bytes.length;
-      const totalFrames = Math.max(1, Math.ceil(totalPayloadBytes / Protocol.MAX_PAYLOAD_BYTES));
-
-      let note = '';
-      if (preset.original) {
-        note = grayscale
-          ? '元解像度のまま白黒高画質で変換しています。'
-          : '元ファイルが大きいため、プロトコル上限（2.25MB）内に収まるよう高画質最適化しました。';
-      }
+      const isWebp = blob.type === 'image/webp';
+      const mimeType = isWebp ? 'image/webp' : 'image/jpeg';
+      const ext = isWebp ? 'webp' : 'jpg';
+      const formatLabel = isWebp ? 'WebP' : 'JPEG';
 
       preparedImage = {
         bytes,
         mimeType,
-        label,
+        fileName: buildCompressedFileName(selectedImageFile.name, ext),
+        formatLabel,
+        isRaw: false,
+        origBytes: selectedImageFile.size,
         width: outW,
         height: outH,
-        totalFrames,
-        note,
       };
 
-      if (sendPreviewObjectUrl) {
-        URL.revokeObjectURL(sendPreviewObjectUrl);
-      }
+      if (sendPreviewObjectUrl) URL.revokeObjectURL(sendPreviewObjectUrl);
       sendPreviewObjectUrl = URL.createObjectURL(blob);
       sendImagePreview.src = sendPreviewObjectUrl;
+      sendImagePreview.hidden = false;
+      sendImagePreviewFallback.hidden = true;
 
       updatePreparedImageMeta();
     } catch (err) {
@@ -499,17 +605,24 @@
       preparedImage = null;
       sendImagePicker.hidden = false;
       sendImagePreviewCard.hidden = true;
-      showSendError(err.message || '画像の処理に失敗しました。');
+      showSendError(
+        err.message ||
+          '画像の処理に失敗しました。HEIC等の特殊な形式は「無圧縮（元データ）」をお試しください。'
+      );
     }
   }
 
   function setSendInterval(ms) {
-    const clamped = Math.max(INTERVAL_MIN, Math.min(INTERVAL_MAX, Math.round(ms / INTERVAL_STEP) * INTERVAL_STEP));
+    const clamped = Math.max(
+      INTERVAL_MIN,
+      Math.min(INTERVAL_MAX, Math.round(ms / INTERVAL_STEP) * INTERVAL_STEP)
+    );
     sendIntervalMs = clamped;
     sendIntervalRange.value = String(clamped);
     sendIntervalLabel.textContent = `${clamped} ms`;
     sendLiveIntervalRange.value = String(clamped);
     sendLiveIntervalLabel.textContent = `${clamped}ms`;
+    updateTransferSpeedUI();
     updatePreparedImageMeta();
   }
 
@@ -566,6 +679,8 @@
 
   function startSending() {
     showSendError('');
+    const streamOpts = { gridSize: sendGridSize, colorCount: sendColorCount };
+    const modeTag = `${sendGridSize}×${sendGridSize}・${sendColorCount}色`;
 
     if (sendMode === 'text') {
       const text = sendTextInput.value;
@@ -575,25 +690,32 @@
         return;
       }
       try {
-        sendPayload = Protocol.createTextStream(text);
+        sendPayload = Protocol.createTextStream(text, streamOpts);
       } catch (err) {
         showSendError(err.message || 'データのエンコードに失敗しました。');
         return;
       }
-      sendTypeLabel.textContent = 'テキスト送信中';
-      sendByteSummary.textContent = `${formatBytes(sendPayload.totalBytes)}（${sendPayload.totalFrames.toLocaleString()}枚）`;
+      sendTypeLabel.textContent = `テキスト (${modeTag})`;
+      sendByteSummary.textContent =
+        `${formatBytes(sendPayload.totalBytes)}（${sendPayload.totalFrames.toLocaleString()}枚）`;
     } else {
       if (!preparedImage) {
         showSendError('送信する画像を選択してください。');
         return;
       }
       try {
-        sendPayload = Protocol.createImageStream(preparedImage.bytes, preparedImage.mimeType);
+        sendPayload = Protocol.createFileStream(
+          preparedImage.bytes,
+          preparedImage.mimeType,
+          preparedImage.fileName,
+          streamOpts
+        );
       } catch (err) {
         showSendError(err.message || '画像データのエンコードに失敗しました。');
         return;
       }
-      sendTypeLabel.textContent = `画像送信中 (${preparedImage.label})`;
+      const kind = preparedImage.isRaw ? '無圧縮' : '圧縮済';
+      sendTypeLabel.textContent = `画像・${kind} (${modeTag})`;
       sendByteSummary.textContent =
         `${formatBytes(preparedImage.bytes.length)}（${sendPayload.totalFrames.toLocaleString()}枚）`;
     }
@@ -666,7 +788,6 @@
     if (totalFrames <= 0) return;
 
     if (totalFrames > BUCKET_MAP_THRESHOLD) {
-      // High-frame-count mode (e.g. high-res / original image): 200 bucket tiles for O(1) 60fps UI
       frameMapBucketMode = true;
       bucketReceivedCounts = new Uint16Array(BUCKET_MAP_COUNT);
       bucketTotals = new Uint16Array(BUCKET_MAP_COUNT);
@@ -757,7 +878,12 @@
     activeSessionId = null;
     activePayloadType = null;
     activeTotalFrames = 0;
+    activeGridSize = null;
+    activeColorCount = null;
+    lockedHint = null;
     receivedFrames.clear();
+    receivedUniqueBytes = 0;
+    sessionStartTime = 0;
     frameDotElements = [];
     frameMapBucketMode = false;
     bucketReceivedCounts = null;
@@ -767,7 +893,7 @@
     crcMissCount = 0;
     isCompleted = false;
     completedText = '';
-    completedImage = null;
+    completedFile = null;
     lastLockTimestamp = 0;
     revokeReceivedImageUrl();
 
@@ -778,11 +904,13 @@
     receiveResultPanel.hidden = true;
     receiveResultTextBox.hidden = false;
     receiveResultImageBox.hidden = true;
+    receivedImagePreview.hidden = false;
+    receivedImageFallback.hidden = true;
     cameraSection.hidden = false;
     setReceiveBadge('idle', '探索中');
     receiveProgressText.textContent = '0 / -- フレーム';
     receiveProgressFill.style.width = '0%';
-    receiveDiagText.textContent = '背面カメラでカラーグリッドをスキャン中...';
+    receiveDiagText.textContent = '背面カメラでカラーグリッドをスキャン中（16/24/32・4/8色 自動対応）';
     cameraGuideLabel.textContent = 'グリッド全体が映るように合わせてください';
     btnCopyText.textContent = 'テキストをコピー';
   }
@@ -810,7 +938,6 @@
         audio: false,
       });
 
-      // User may have navigated away while waiting for permission
       if (currentScreen !== 'receive') {
         stream.getTracks().forEach((t) => t.stop());
         return;
@@ -877,7 +1004,6 @@
     overlayCtx.clearRect(0, 0, cssW, cssH);
 
     if (result && result.detected && result.boardCorners && result.corners) {
-      // Exact object-fit: cover mapping from analysis canvas -> overlay CSS coords
       const vw = cameraVideo.videoWidth || analysisW;
       const vh = cameraVideo.videoHeight || analysisH;
       const coverScale = Math.max(cssW / vw, cssH / vh);
@@ -895,7 +1021,6 @@
       const finderPts = result.corners.map(mapPt);
       const strokeColor = result.frame ? '#10b981' : '#f59e0b';
 
-      // Draw outer 16x16 grid outline
       overlayCtx.beginPath();
       overlayCtx.moveTo(boardPts[0].x, boardPts[0].y);
       for (let i = 1; i < 4; i++) {
@@ -906,7 +1031,6 @@
       overlayCtx.strokeStyle = strokeColor;
       overlayCtx.stroke();
 
-      // Draw 4 corner finder center markers
       for (let i = 0; i < 4; i++) {
         overlayCtx.beginPath();
         overlayCtx.arc(finderPts[i].x, finderPts[i].y, 6, 0, Math.PI * 2);
@@ -917,7 +1041,6 @@
         overlayCtx.stroke();
       }
     } else {
-      // Subtle alignment bracket guide when searching
       const side = Math.min(cssW, cssH) * 0.68;
       const x0 = (cssW - side) * 0.5;
       const y0 = (cssH - side) * 0.5;
@@ -927,19 +1050,15 @@
       overlayCtx.lineWidth = 3;
       overlayCtx.lineCap = 'round';
       overlayCtx.beginPath();
-      // TL
       overlayCtx.moveTo(x0, y0 + leg);
       overlayCtx.lineTo(x0, y0);
       overlayCtx.lineTo(x0 + leg, y0);
-      // TR
       overlayCtx.moveTo(x0 + side - leg, y0);
       overlayCtx.lineTo(x0 + side, y0);
       overlayCtx.lineTo(x0 + side, y0 + leg);
-      // BR
       overlayCtx.moveTo(x0 + side, y0 + side - leg);
       overlayCtx.lineTo(x0 + side, y0 + side);
       overlayCtx.lineTo(x0 + side - leg, y0 + side);
-      // BL
       overlayCtx.moveTo(x0 + leg, y0 + side);
       overlayCtx.lineTo(x0, y0 + side);
       overlayCtx.lineTo(x0, y0 + side - leg);
@@ -949,44 +1068,58 @@
     overlayCtx.restore();
   }
 
-  function handleDecodedFrame(frame) {
+  function handleDecodedFrame(result, now) {
+    const frame = result.frame;
     validReadCount++;
+    lockedHint = {
+      gridSize: result.gridSize,
+      colorCount: result.colorCount,
+      rotation: result.rotation,
+    };
 
-    // Detect brand new transfer session
     if (
       activeSessionId === null ||
       frame.sessionId !== activeSessionId ||
       frame.totalFrames !== activeTotalFrames ||
-      frame.payloadType !== activePayloadType
+      frame.payloadType !== activePayloadType ||
+      frame.gridSize !== activeGridSize ||
+      frame.colorCount !== activeColorCount
     ) {
       activeSessionId = frame.sessionId;
       activePayloadType = frame.payloadType;
       activeTotalFrames = frame.totalFrames;
+      activeGridSize = frame.gridSize;
+      activeColorCount = frame.colorCount;
       receivedFrames.clear();
+      receivedUniqueBytes = 0;
+      sessionStartTime = now;
       rebuildFrameMap(activeTotalFrames);
     }
 
     const isNewFrame = !receivedFrames.has(frame.frameIndex);
     if (isNewFrame) {
       receivedFrames.set(frame.frameIndex, frame.payload);
+      receivedUniqueBytes += frame.payload.length;
     }
 
-    const receivingLabel = activePayloadType === 'image' ? '画像受信中' : 'テキスト受信中';
+    const modeTag = `${activeGridSize}×${activeGridSize}・${activeColorCount}色`;
+    const receivingLabel =
+      activePayloadType === 'file' ? `画像受信中 (${modeTag})` : `テキスト受信中 (${modeTag})`;
     setReceiveBadge('receiving', receivingLabel);
     updateReceiveProgressUI(frame.frameIndex, isNewFrame);
 
-    // Check completion
     if (receivedFrames.size === activeTotalFrames) {
-      if (activePayloadType === 'image') {
-        const assembled = Protocol.assembleFramesToImage(receivedFrames, activeTotalFrames);
+      if (activePayloadType === 'file') {
+        const assembled = Protocol.assembleFramesToFile(receivedFrames, activeTotalFrames);
         if (assembled && !assembled.error) {
-          completeImageReception(assembled, activeTotalFrames);
+          completeFileReception(assembled, activeTotalFrames);
         } else {
-          // Extremely rare whole-image CRC-32 mismatch: clear and re-read cleanly
           receivedFrames.clear();
+          receivedUniqueBytes = 0;
+          sessionStartTime = now;
           rebuildFrameMap(activeTotalFrames);
           updateReceiveProgressUI(-1, false);
-          receiveDiagText.textContent = '画像チェックサム不一致のため再受信しています...';
+          receiveDiagText.textContent = 'ファイルCRC-32不一致のため再受信しています...';
         }
       } else {
         const assembled = Protocol.assembleFramesToText(receivedFrames, activeTotalFrames);
@@ -1000,7 +1133,7 @@
   function completeTextReception(text, totalBytes, totalFrames) {
     isCompleted = true;
     completedText = text;
-    completedImage = null;
+    completedFile = null;
 
     stopReceiverCamera();
 
@@ -1013,22 +1146,21 @@
     receiveResultImageBox.hidden = true;
 
     receivedTextOutput.value = text;
-    receiveResultMeta.textContent = `全 ${totalFrames} フレーム / ${totalBytes.toLocaleString()} バイト`;
+    receiveResultMeta.textContent = `全 ${totalFrames.toLocaleString()} フレーム / ${formatBytes(totalBytes)}`;
 
     if (typeof navigator.vibrate === 'function') {
       navigator.vibrate(35);
     }
   }
 
-  function completeImageReception(assembled, totalFrames) {
+  function completeFileReception(assembled, totalFrames) {
     isCompleted = true;
     completedText = '';
     const blob = new Blob([assembled.bytes], { type: assembled.mimeType });
-    completedImage = {
+    completedFile = {
       blob,
       mimeType: assembled.mimeType,
-      ext: assembled.ext,
-      label: assembled.label,
+      fileName: assembled.fileName,
       totalBytes: assembled.totalBytes,
     };
 
@@ -1041,29 +1173,32 @@
     receiveResultPanel.hidden = false;
     receiveResultTextBox.hidden = true;
     receiveResultImageBox.hidden = false;
+    receivedFileHeading.textContent = `受信ファイル: ${assembled.fileName}（CRC-32検証済み）`;
 
     revokeReceivedImageUrl();
     receivedImageObjectUrl = URL.createObjectURL(blob);
-    receivedImagePreview.src = receivedImageObjectUrl;
-    receiveResultMeta.textContent =
-      `全 ${totalFrames} フレーム / ${formatBytes(assembled.totalBytes)} (${assembled.label})`;
+    receivedImagePreview.hidden = false;
+    receivedImageFallback.hidden = true;
 
-    // Update meta with actual pixel dimensions once loaded
     receivedImagePreview.onload = () => {
       if (receivedImagePreview.naturalWidth > 0) {
         receiveResultMeta.textContent =
-          `${receivedImagePreview.naturalWidth}×${receivedImagePreview.naturalHeight} ` +
-          `${assembled.label} / ${formatBytes(assembled.totalBytes)} (${totalFrames}枚)`;
+          `${receivedImagePreview.naturalWidth}×${receivedImagePreview.naturalHeight} / ` +
+          `${formatBytes(assembled.totalBytes)} (${totalFrames.toLocaleString()}枚)`;
       }
     };
+    receivedImagePreview.onerror = () => {
+      receivedImagePreview.hidden = true;
+      receivedImageFallback.hidden = false;
+    };
+    receivedImagePreview.src = receivedImageObjectUrl;
+    receiveResultMeta.textContent =
+      `${formatBytes(assembled.totalBytes)} / ${totalFrames.toLocaleString()}枚 (${assembled.mimeType})`;
 
-    // Show Web Share button on Android Chrome if file sharing is supported
     let canShareFile = false;
     try {
       if (typeof File !== 'undefined' && navigator.canShare) {
-        const testFile = new File([blob], makeTimestampName(assembled.ext), {
-          type: assembled.mimeType,
-        });
+        const testFile = new File([blob], assembled.fileName, { type: assembled.mimeType });
         canShareFile = navigator.canShare({ files: [testFile] });
       }
     } catch (_err) {
@@ -1118,21 +1253,21 @@
 
     analysisCtx.drawImage(cameraVideo, 0, 0, aw, ah);
     const imgData = analysisCtx.getImageData(0, 0, aw, ah);
-    const result = Vision.analyzeImageRGBA(imgData.data, aw, ah);
+    const result = Vision.analyzeImageRGBA(imgData.data, aw, ah, lockedHint);
 
     drawOverlay(aw, ah, result);
 
     if (result.detected) {
       lastLockTimestamp = now;
       if (result.frame) {
-        const typeTag = result.frame.payloadType === 'image' ? '画像' : 'テキスト';
+        const typeTag = result.frame.payloadType === 'file' ? '画像' : 'テキスト';
         cameraGuideLabel.textContent =
-          `${typeTag} #${result.frame.frameIndex + 1} / ${result.frame.totalFrames} 読取OK`;
-        handleDecodedFrame(result.frame);
+          `${typeTag} #${result.frame.frameIndex + 1} / ${result.frame.totalFrames} (${result.gridSize}×${result.gridSize}・${result.colorCount}色)`;
+        handleDecodedFrame(result, now);
       } else {
         crcMissCount++;
         if (activeTotalFrames === 0) {
-          setReceiveBadge('locked', '位置検出中');
+          setReceiveBadge('locked', `位置検出 (${result.gridSize || '?'}×${result.gridSize || '?'})`);
         }
         cameraGuideLabel.textContent = 'グリッド検出・色解析中（ブレずに保持）';
       }
@@ -1144,13 +1279,18 @@
     }
 
     if (!isCompleted) {
+      let speedPart = '';
+      if (sessionStartTime > 0 && receivedUniqueBytes > 0) {
+        const elapsedSec = Math.max(0.5, (now - sessionStartTime) / 1000);
+        speedPart = ` / 実測 ${formatSpeed(receivedUniqueBytes / elapsedSec)}`;
+      }
       receiveDiagText.textContent =
-        `CRC一致: ${validReadCount}回 / 再試行: ${crcMissCount}回（解析解像度 ${aw}×${ah}）`;
+        `CRC一致: ${validReadCount} / 再試行: ${crcMissCount}${speedPart} (${aw}×${ah})`;
     }
   }
 
   // =========================================================================
-  // Clipboard Copy, File Download, and Image Share
+  // Clipboard Copy, File Download, and Share
   // =========================================================================
   async function copyReceivedText() {
     if (!completedText && !receivedTextOutput.value) return;
@@ -1204,15 +1344,15 @@
   }
 
   function saveReceivedImageFile() {
-    if (!completedImage) return;
-    triggerBlobDownload(completedImage.blob, makeTimestampName(completedImage.ext));
+    if (!completedFile) return;
+    triggerBlobDownload(completedFile.blob, completedFile.fileName);
   }
 
   async function shareReceivedImage() {
-    if (!completedImage || !navigator.share) return;
+    if (!completedFile || !navigator.share) return;
     try {
-      const file = new File([completedImage.blob], makeTimestampName(completedImage.ext), {
-        type: completedImage.mimeType,
+      const file = new File([completedFile.blob], completedFile.fileName, {
+        type: completedFile.mimeType,
       });
       await navigator.share({
         title: 'Goma Beam 受信画像',
@@ -1257,6 +1397,7 @@
       presetButtons.forEach((b) =>
         b.classList.toggle('preset-btn--active', b === btn)
       );
+      updateGrayscaleOptionState();
       if (selectedImageFile) {
         compressSelectedImage();
       }
@@ -1264,9 +1405,17 @@
   });
 
   sendImageGrayscale.addEventListener('change', () => {
-    if (selectedImageFile) {
+    if (selectedImageFile && selectedPreset !== 'raw') {
       compressSelectedImage();
     }
+  });
+
+  gridSizeButtons.forEach((btn) => {
+    btn.addEventListener('click', () => setSendGridSize(Number(btn.dataset.gridSize)));
+  });
+
+  colorCountButtons.forEach((btn) => {
+    btn.addEventListener('click', () => setSendColorCount(Number(btn.dataset.colorCount)));
   });
 
   sendIntervalRange.addEventListener('input', (e) => setSendInterval(Number(e.target.value)));
@@ -1300,8 +1449,11 @@
     startReceiverCamera();
   });
 
-  // Initialize default values
+  // Initialize defaults
   setSendMode('text');
+  setSendGridSize(16);
+  setSendColorCount(4);
   setSendInterval(300);
+  updateGrayscaleOptionState();
   updateSendMeta();
 })();

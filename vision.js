@@ -1,14 +1,8 @@
 /**
- * Goma Beam - Computer Vision Decoder (Finder Detection, Homography, Color Calibration)
+ * Goma Beam - Multi-Density (16/24/32) & Multi-Color (4/8) Computer Vision Decoder
  *
- * Pipeline per frame (downsampled to ~360-400px for mobile performance):
- *  1. Compute V(x,y) = max(R,G,B) so all 4 RGBW data colors are bright and only black finder rings are dark.
- *  2. Integral image -> adaptive local thresholding.
- *  3. Horizontal + vertical + diagonal 1:1:1 (B:W:B) scanline detection for 3x3 finder rings.
- *  4. Cluster finder centers and select the best geometrically valid 4-corner quad (13-module spacing).
- *  5. Solve 8-DOF projective homography from finder centers to camera pixels.
- *  6. Sample 5-point median RGB inside each calibration & data cell.
- *  7. Classify 176 data cells using live per-frame calibration (median, IDW local, chroma-luma) + CRC-16 check.
+ * Automatically detects grid size (16x16, 24x24, 32x32) and color count (4 or 8 colors)
+ * from the camera image with zero manual configuration required on the receiver.
  */
 (function (root) {
   'use strict';
@@ -17,6 +11,11 @@
     typeof module !== 'undefined' && module.exports
       ? require('./protocol.js')
       : root.GomaProtocol;
+
+  const GRID_SPANS = Protocol.SUPPORTED_GRID_SIZES.map((g) => ({
+    gridSize: g,
+    span: g - 3, // 13, 21, 29
+  }));
 
   // Reusable buffers to avoid GC pressure on mobile Chrome
   let cachedW = 0;
@@ -60,7 +59,7 @@
   }
 
   function adaptiveBinarize(w, h, ratio, minDiff) {
-    const rad = Math.max(8, Math.round(Math.min(w, h) / 11));
+    const rad = Math.max(8, Math.round(Math.min(w, h) / 12));
     const iw = w + 1;
 
     for (let y = 0; y < h; y++) {
@@ -103,7 +102,6 @@
     if (ix < 1 || ix >= w - 1) return null;
     if (darkBuf[startY * w + ix] !== 0) return null;
 
-    // White center vertically
     let yTop = startY;
     while (yTop >= 0 && darkBuf[yTop * w + ix] === 0) yTop--;
     let yBot = startY;
@@ -112,13 +110,11 @@
 
     const vw = yBot - yTop - 1;
 
-    // Top black bar
     let yBTop = yTop;
     while (yBTop >= 0 && darkBuf[yBTop * w + ix] === 1) yBTop--;
     const bUp = yTop - yBTop;
     if (yBTop < 0 || bUp < 1) return null;
 
-    // Bottom black bar
     let yBBot = yBot;
     while (yBBot < h && darkBuf[yBBot * w + ix] === 1) yBBot++;
     const bDown = yBBot - yBot;
@@ -130,7 +126,6 @@
     const ratioHV = vTotal / hTotal;
     if (ratioHV < 0.52 || ratioHV > 1.9) return null;
 
-    // Check outer white margin above and below
     const vUnit = vTotal / 3;
     const minOuter = Math.max(1, Math.floor(vUnit * 0.3));
     let wUp = 0;
@@ -143,7 +138,6 @@
     const iy = Math.round(cy);
     if (iy < 1 || iy >= h - 1 || darkBuf[iy * w + ix] !== 0) return null;
 
-    // Refine horizontal center at iy
     let xLeft = ix;
     while (xLeft >= 0 && darkBuf[iy * w + xLeft] === 0) xLeft--;
     let xRight = ix;
@@ -164,7 +158,7 @@
     const refinedHTotal = bLeft + hw + bRight;
     const modSize = (refinedHTotal + vTotal) / 6;
 
-    // Diagonal cross-check in all 4 diagonal directions to confirm closed black square ring
+    // Diagonal cross-check along 4 rays to confirm closed black square ring
     const dirs = [
       [1, 1],
       [-1, -1],
@@ -180,7 +174,7 @@
       let step = 1;
       let wSteps = 0;
       let bSteps = 0;
-      let state = 0; // 0: white center, 1: black ring, 2: emerged to outer white
+      let state = 0;
       while (step <= maxSteps) {
         const px = rix + dx * step;
         const py = iy + dy * step;
@@ -214,22 +208,16 @@
     }
     if (diagPass < 3) return null;
 
-    return {
-      x: refinedCx,
-      y: cy,
-      modSize,
-    };
+    return { x: refinedCx, y: cy, modSize };
   }
 
   function detectFinderClusters(w, h) {
     const minDim = Math.min(w, h);
-    const minUnit = Math.max(2.0, minDim / 140);
+    const minUnit = Math.max(1.8, minDim / 185);
     const maxUnit = minDim / 5.5;
-    const rowStep = minDim >= 240 ? 2 : 1;
+    const rowStep = minDim >= 260 ? 2 : 1;
 
     const clusters = [];
-
-    // Reusable per-row run arrays
     const runColor = new Uint8Array(w);
     const runLen = new Int16Array(w);
     const runStart = new Int16Array(w);
@@ -256,7 +244,6 @@
       runStart[numRuns] = startX;
       numRuns++;
 
-      // Look for White(0) - Black(1) - White(0) - Black(1) - White(0)
       for (let i = 0; i <= numRuns - 5; i++) {
         if (
           runColor[i] !== 0 ||
@@ -282,7 +269,6 @@
         const candidate = verifyVerticalAndRefine(cx, y, hTotal, w, h, minUnit, maxUnit);
         if (!candidate) continue;
 
-        // Merge into existing cluster if close
         let merged = false;
         for (let k = 0; k < clusters.length; k++) {
           const cl = clusters[k];
@@ -317,9 +303,8 @@
       }
     }
 
-    // Filter out weak 1-hit noise if we have stronger candidates
     clusters.sort((a, b) => b.count - a.count);
-    return clusters.slice(0, 12);
+    return clusters.slice(0, 14);
   }
 
   function dist(a, b) {
@@ -332,9 +317,17 @@
     return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
   }
 
-  /**
-   * Order 4 points clockwise in screen coordinates (y-down) starting at top-leftmost.
-   */
+  function quadArea(q) {
+    return (
+      Math.abs(
+        q[0].x * q[1].y - q[1].x * q[0].y +
+        q[1].x * q[2].y - q[2].x * q[1].y +
+        q[2].x * q[3].y - q[3].x * q[2].y +
+        q[3].x * q[0].y - q[0].x * q[3].y
+      ) * 0.5
+    );
+  }
+
   function orderQuadClockwise(pts) {
     let mx = 0;
     let my = 0;
@@ -345,12 +338,10 @@
     mx *= 0.25;
     my *= 0.25;
 
-    // Sort by angle in screen coords (y-down): atan2 increasing goes clockwise (TR -> BR -> BL -> TL)
     const sorted = pts.slice().sort(
       (a, b) => Math.atan2(a.y - my, a.x - mx) - Math.atan2(b.y - my, b.x - mx)
     );
 
-    // Ensure strict convexity (all cross products positive in y-down clockwise order)
     for (let i = 0; i < 4; i++) {
       const o = sorted[i];
       const a = sorted[(i + 1) % 4];
@@ -358,7 +349,6 @@
       if (cross(o, a, b) <= 0) return null;
     }
 
-    // Rotate so index 0 is closest to top-left (minimum x + y)
     let tlIdx = 0;
     let bestSum = Infinity;
     for (let i = 0; i < 4; i++) {
@@ -377,9 +367,12 @@
     ];
   }
 
-  function selectBestQuads(clusters) {
+  /**
+   * Select top geometrically valid 4-corner quads across 16x16, 24x24, and 32x32 spans.
+   */
+  function selectBestQuads(clusters, hint) {
     if (clusters.length < 4) return [];
-    const n = Math.min(clusters.length, 10);
+    const n = Math.min(clusters.length, 12);
     const quads = [];
 
     for (let i = 0; i < n - 3; i++) {
@@ -398,47 +391,62 @@
             const s1 = dist(ordered[1], ordered[2]);
             const s2 = dist(ordered[2], ordered[3]);
             const s3 = dist(ordered[3], ordered[0]);
-            const avgMod = (raw[0].modSize + raw[1].modSize + raw[2].modSize + raw[3].modSize) * 0.25;
-
-            // Finder centers are 13.0 modules apart (1.5 to 14.5)
-            const expectedSide = 13.0 * avgMod;
-            const sides = [s0, s1, s2, s3];
-            let geomErr = 0;
-            let valid = true;
-            for (let s = 0; s < 4; s++) {
-              const ratio = sides[s] / expectedSide;
-              if (ratio < 0.55 || ratio > 1.75) {
-                valid = false;
-                break;
-              }
-              geomErr += Math.abs(ratio - 1.0);
-            }
-            if (!valid) continue;
-
-            // Opposite sides shouldn't diverge too wildly
             if (Math.max(s0, s2) / Math.min(s0, s2) > 2.1) continue;
             if (Math.max(s1, s3) / Math.min(s1, s3) > 2.1) continue;
 
+            const avgMod = (raw[0].modSize + raw[1].modSize + raw[2].modSize + raw[3].modSize) * 0.25;
+            const sides = [s0, s1, s2, s3];
+
+            // Match against supported grid spans (13, 21, 29 modules)
+            const matchedSizes = [];
+            for (let gIdx = 0; gIdx < GRID_SPANS.length; gIdx++) {
+              const { gridSize, span } = GRID_SPANS[gIdx];
+              const expectedSide = span * avgMod;
+              let geomErr = 0;
+              let ok = true;
+              for (let s = 0; s < 4; s++) {
+                const ratio = sides[s] / expectedSide;
+                if (ratio < 0.62 || ratio > 1.52) {
+                  ok = false;
+                  break;
+                }
+                geomErr += Math.abs(ratio - 1.0);
+              }
+              if (ok) {
+                matchedSizes.push({ gridSize, geomErr });
+              }
+            }
+            if (matchedSizes.length === 0) continue;
+
+            matchedSizes.sort((a, b) => {
+              // Slight tie-breaker preference for previously locked gridSize
+              const aBonus = hint && hint.gridSize === a.gridSize ? -0.15 : 0;
+              const bBonus = hint && hint.gridSize === b.gridSize ? -0.15 : 0;
+              return a.geomErr + aBonus - (b.geomErr + bBonus);
+            });
+
+            const bestErr = matchedSizes[0].geomErr;
             const votes = raw[0].count + raw[1].count + raw[2].count + raw[3].count;
             const modSpread = (maxMod - minMod) / avgMod;
-            const score = votes * 2.0 - geomErr * 10.0 - modSpread * 6.0;
+            const areaBonus = Math.sqrt(quadArea(ordered)) * 0.04;
+            const score = votes * 2.0 + areaBonus - bestErr * 12.0 - modSpread * 6.0;
 
-            quads.push({ corners: ordered, score, avgMod });
+            quads.push({
+              corners: ordered,
+              candidateGridSizes: matchedSizes.map((m) => m.gridSize),
+              score,
+              avgMod,
+            });
           }
         }
       }
     }
 
     quads.sort((a, b) => b.score - a.score);
-    return quads.slice(0, 3);
+    return quads.slice(0, 4);
   }
 
-  /**
-   * Solve 3x3 projective homography H mapping 4 src points -> 4 dst points.
-   * Returns Float64Array(9) with H[8] = 1, or null if singular.
-   */
   function solveHomography(src, dst) {
-    // 8x9 augmented matrix for Ah = b
     const A = [];
     for (let i = 0; i < 4; i++) {
       const sx = src[i].x;
@@ -449,7 +457,6 @@
       A.push([0, 0, 0, sx, sy, 1, -dy * sx, -dy * sy, dy]);
     }
 
-    // Gaussian elimination with partial pivoting
     for (let col = 0; col < 8; col++) {
       let pivotRow = col;
       let maxVal = Math.abs(A[col][col]);
@@ -496,7 +503,6 @@
   }
 
   function median5(a, b, c, d, e) {
-    // Fast sorting network for 5 elements -> return middle element
     let t;
     if (a > b) { t = a; a = b; b = t; }
     if (c > d) { t = c; c = d; d = t; }
@@ -520,15 +526,12 @@
     return (low + high) * 0.5;
   }
 
-  /**
-   * Sample 5 points inside the inner 32% of grid cell (c, r) and return channel-wise median [r, g, b].
-   */
   const SAMPLE_OFFSETS = [
     [0.5, 0.5],
-    [0.36, 0.36],
-    [0.64, 0.36],
-    [0.36, 0.64],
-    [0.64, 0.64],
+    [0.37, 0.37],
+    [0.63, 0.37],
+    [0.37, 0.63],
+    [0.63, 0.63],
   ];
 
   function sampleCellRGB(rgba, w, h, H, c, r) {
@@ -560,8 +563,8 @@
     ];
   }
 
-  function rotateCoord(r, c, rot) {
-    const max = Protocol.GRID_SIZE - 1;
+  function rotateCoord(gridSize, r, c, rot) {
+    const max = gridSize - 1;
     if (rot === 0) return [r, c];
     if (rot === 1) return [c, max - r];
     if (rot === 2) return [max - r, max - c];
@@ -593,25 +596,25 @@
     return d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
   }
 
-  function classifyAndDecodeWithAmbiguityFlip(samples, getPrototypesFn, useChromaLuma) {
+  function classifyAndDecode(samples, getPrototypesFn, spec, featureTransform, use4D) {
     const n = samples.length;
+    const K = spec.colorCount;
     const symbols = new Uint8Array(n);
     let worstIdx = -1;
     let worstRatio = 0;
     let worstSecond = 0;
 
     for (let i = 0; i < n; i++) {
-      const sample = samples[i];
+      const feat = featureTransform ? featureTransform(samples[i]) : samples[i];
       const protos = getPrototypesFn(i);
-      const feat = useChromaLuma ? toChromaLuma(sample) : sample;
 
       let bestK = 0;
       let bestD = Infinity;
       let secondK = 0;
       let secondD = Infinity;
 
-      for (let k = 0; k < 4; k++) {
-        const d = useChromaLuma ? distSq4(feat, protos[k]) : distSqRGB(feat, protos[k]);
+      for (let k = 0; k < K; k++) {
+        const d = use4D ? distSq4(feat, protos[k]) : distSqRGB(feat, protos[k]);
         if (d < bestD) {
           secondD = bestD;
           secondK = bestK;
@@ -632,140 +635,194 @@
       }
     }
 
-    const decoded = Protocol.decodeSymbolsToFrame(symbols);
+    const decoded = Protocol.decodeSymbolsToFrame(symbols, spec.gridSize, spec.colorCount);
     if (decoded) return decoded;
 
-    // If a single cell was right on the boundary, try flipping only that one cell
+    // Single-most-ambiguous boundary cell retry (only 1 extra CRC check)
     if (worstIdx >= 0 && worstRatio > 0.65) {
       symbols[worstIdx] = worstSecond;
-      const retry = Protocol.decodeSymbolsToFrame(symbols);
+      const retry = Protocol.decodeSymbolsToFrame(symbols, spec.gridSize, spec.colorCount);
       if (retry) return retry;
     }
 
     return null;
   }
 
-  function decodeFromHomography(rgba, w, h, H) {
-    // Pre-sample all 16x16 cell colors once (only 192 cells actually needed: 16 cal + 176 data)
-    const gridRGB = new Array(256);
-    for (let r = 0; r < 16; r++) {
-      for (let c = 0; c < 16; c++) {
-        if (Protocol.isFinderRegion(r, c)) continue;
-        gridRGB[r * 16 + c] = sampleCellRGB(rgba, w, h, H, c, r);
+  function decodeForSpecAndRotation(gridRGB, spec, rot) {
+    const { gridSize, colorCount, calibrationCells, dataCells } = spec;
+    const calSamples = new Array(colorCount);
+    const calCoords = new Array(colorCount);
+    for (let k = 0; k < colorCount; k++) {
+      calSamples[k] = [];
+      calCoords[k] = [];
+    }
+
+    for (let i = 0; i < calibrationCells.length; i++) {
+      const cell = calibrationCells[i];
+      const [gr, gc] = rotateCoord(gridSize, cell.r, cell.c, rot);
+      calSamples[cell.color].push(gridRGB[gr * gridSize + gc]);
+      calCoords[cell.color].push([cell.r, cell.c]);
+    }
+
+    const medianProtos = new Array(colorCount);
+    let minR = 255, maxR = 0;
+    let minG = 255, maxG = 0;
+    let minB = 255, maxB = 0;
+
+    for (let k = 0; k < colorCount; k++) {
+      const s = calSamples[k];
+      const p = [
+        median4(s[0][0], s[1][0], s[2][0], s[3][0]),
+        median4(s[0][1], s[1][1], s[2][1], s[3][1]),
+        median4(s[0][2], s[1][2], s[2][2], s[3][2]),
+      ];
+      medianProtos[k] = p;
+      if (p[0] < minR) minR = p[0];
+      if (p[0] > maxR) maxR = p[0];
+      if (p[1] < minG) minG = p[1];
+      if (p[1] > maxG) maxG = p[1];
+      if (p[2] < minB) minB = p[2];
+      if (p[2] > maxB) maxB = p[2];
+    }
+
+    // Reject collapsed calibration prototypes
+    let minSepSq = Infinity;
+    for (let a = 0; a < colorCount; a++) {
+      for (let b = a + 1; b < colorCount; b++) {
+        const d = distSqRGB(medianProtos[a], medianProtos[b]);
+        if (d < minSepSq) minSepSq = d;
+      }
+    }
+    if (minSepSq < 225) return null;
+
+    // Gather data samples in this rotation
+    const dataSamples = new Array(dataCells.length);
+    for (let i = 0; i < dataCells.length; i++) {
+      const [gr, gc] = rotateCoord(gridSize, dataCells[i].r, dataCells[i].c, rot);
+      dataSamples[i] = gridRGB[gr * gridSize + gc];
+    }
+
+    // Attempt 1: Global median RGB prototypes
+    let decoded = classifyAndDecode(dataSamples, () => medianProtos, spec, null, false);
+    if (decoded) return { frame: decoded, mode: 'median' };
+
+    // Attempt 2: Inverse-Distance Weighted (IDW) local prototypes (compensates spatial glare/vignette)
+    const idwSoft = gridSize * 0.8;
+    decoded = classifyAndDecode(
+      dataSamples,
+      (i) => {
+        const drCell = dataCells[i].r;
+        const dcCell = dataCells[i].c;
+        const localProtos = new Array(colorCount);
+        for (let k = 0; k < colorCount; k++) {
+          let wSum = 0, rSum = 0, gSum = 0, bSum = 0;
+          const coordsK = calCoords[k];
+          const samplesK = calSamples[k];
+          for (let m = 0; m < 4; m++) {
+            const cr = coordsK[m][0];
+            const cc = coordsK[m][1];
+            const dSq = (drCell - cr) * (drCell - cr) + (dcCell - cc) * (dcCell - cc);
+            const weight = 1.0 / (dSq + idwSoft);
+            const rgb = samplesK[m];
+            wSum += weight;
+            rSum += rgb[0] * weight;
+            gSum += rgb[1] * weight;
+            bSum += rgb[2] * weight;
+          }
+          localProtos[k] = [rSum / wSum, gSum / wSum, bSum / wSum];
+        }
+        return localProtos;
+      },
+      spec,
+      null,
+      false
+    );
+    if (decoded) return { frame: decoded, mode: 'idw' };
+
+    // Attempt 3: Per-channel min-max normalized RGB (cancels glare offset, gain, and white-balance cast)
+    const spanR = Math.max(20, maxR - minR);
+    const spanG = Math.max(20, maxG - minG);
+    const spanB = Math.max(20, maxB - minB);
+    const normFn = (rgb) => [
+      ((rgb[0] - minR) / spanR) * 255,
+      ((rgb[1] - minG) / spanG) * 255,
+      ((rgb[2] - minB) / spanB) * 255,
+    ];
+    const normProtos = medianProtos.map(normFn);
+    decoded = classifyAndDecode(dataSamples, () => normProtos, spec, normFn, false);
+    if (decoded) return { frame: decoded, mode: 'minmax' };
+
+    // Attempt 4 (4-color): Normalized chromaticity + luma
+    if (colorCount === 4) {
+      const chromaProtos = medianProtos.map(toChromaLuma);
+      decoded = classifyAndDecode(dataSamples, () => chromaProtos, spec, toChromaLuma, true);
+      if (decoded) return { frame: decoded, mode: 'chroma' };
+    }
+
+    return null;
+  }
+
+  function decodeFromHomography(rgba, w, h, H, gridSize, hint) {
+    // Sample all non-finder cells once for this gridSize
+    const gridRGB = new Array(gridSize * gridSize);
+    for (let r = 0; r < gridSize; r++) {
+      for (let c = 0; c < gridSize; c++) {
+        if (Protocol.isFinderRegionFor(gridSize, r, c)) continue;
+        gridRGB[r * gridSize + c] = sampleCellRGB(rgba, w, h, H, c, r);
       }
     }
 
-    const calCells = Protocol.CALIBRATION_CELLS;
-    const dataCells = Protocol.DATA_CELLS;
-
-    // Try rotation 0 first (normal upright), then 90 / 180 / 270 degrees
-    for (let rot = 0; rot < 4; rot++) {
-      // Collect 4 calibration samples per color
-      const calSamples = [[], [], [], []];
-      const calCoords = [[], [], [], []];
-
-      for (let i = 0; i < calCells.length; i++) {
-        const cell = calCells[i];
-        const [gr, gc] = rotateCoord(cell.r, cell.c, rot);
-        calSamples[cell.color].push(gridRGB[gr * 16 + gc]);
-        calCoords[cell.color].push([cell.r, cell.c]);
+    // Order color counts to test (honor locked session hint first, else inspect 8-color Black slot)
+    let colorOrder = [4, 8];
+    if (hint && hint.gridSize === gridSize && (hint.colorCount === 4 || hint.colorCount === 8)) {
+      colorOrder = hint.colorCount === 8 ? [8, 4] : [4, 8];
+    } else {
+      const cal8Start = Math.floor((gridSize - 8) / 2);
+      const topSlot0 = gridRGB[cal8Start];
+      const topSlot7 = gridRGB[cal8Start + 7];
+      if (topSlot0 && topSlot7) {
+        const v0 = Math.max(topSlot0[0], topSlot0[1], topSlot0[2]);
+        const v7 = Math.max(topSlot7[0], topSlot7[1], topSlot7[2]);
+        if (v0 < v7 * 0.52) colorOrder = [8, 4];
       }
+    }
 
-      // Compute global median prototypes for the 4 colors
-      const medianProtos = new Array(4);
-      for (let k = 0; k < 4; k++) {
-        const s = calSamples[k];
-        medianProtos[k] = [
-          median4(s[0][0], s[1][0], s[2][0], s[3][0]),
-          median4(s[0][1], s[1][1], s[2][1], s[3][1]),
-          median4(s[0][2], s[1][2], s[2][2], s[3][2]),
-        ];
-      }
+    // Order rotations to test (honor locked rotation hint first)
+    const rotOrder = [0, 1, 2, 3];
+    if (hint && hint.rotation >= 1 && hint.rotation <= 3) {
+      rotOrder.splice(rotOrder.indexOf(hint.rotation), 1);
+      rotOrder.unshift(hint.rotation);
+    }
 
-      // Sanity check: prototypes should be reasonably distinct
-      let minSepSq = Infinity;
-      for (let a = 0; a < 4; a++) {
-        for (let b = a + 1; b < 4; b++) {
-          const d = distSqRGB(medianProtos[a], medianProtos[b]);
-          if (d < minSepSq) minSepSq = d;
+    for (let cIdx = 0; cIdx < colorOrder.length; cIdx++) {
+      const colorCount = colorOrder[cIdx];
+      const spec = Protocol.getGridSpec(gridSize, colorCount);
+
+      for (let rIdx = 0; rIdx < rotOrder.length; rIdx++) {
+        const rot = rotOrder[rIdx];
+        const decoded = decodeForSpecAndRotation(gridRGB, spec, rot);
+        if (decoded) {
+          return {
+            frame: decoded.frame,
+            gridSize,
+            colorCount,
+            rotation: rot,
+            mode: decoded.mode,
+          };
         }
       }
-      if (minSepSq < 400) continue; // prototypes collapsed (<20 RGB units apart)
-
-      // Gather rotated data cell samples
-      const dataSamples = new Array(dataCells.length);
-      for (let i = 0; i < dataCells.length; i++) {
-        const [gr, gc] = rotateCoord(dataCells[i].r, dataCells[i].c, rot);
-        dataSamples[i] = gridRGB[gr * 16 + gc];
-      }
-
-      // Attempt 1: Global median RGB prototypes
-      let decoded = classifyAndDecodeWithAmbiguityFlip(
-        dataSamples,
-        () => medianProtos,
-        false
-      );
-      if (decoded) return { frame: decoded, rotation: rot, mode: 'median' };
-
-      // Attempt 2: Inverse-Distance Weighted (IDW) local prototypes (compensates spatial lighting/glare gradients)
-      decoded = classifyAndDecodeWithAmbiguityFlip(
-        dataSamples,
-        (i) => {
-          const drCell = dataCells[i].r;
-          const dcCell = dataCells[i].c;
-          const localProtos = new Array(4);
-          for (let k = 0; k < 4; k++) {
-            let wSum = 0;
-            let rSum = 0;
-            let gSum = 0;
-            let bSum = 0;
-            for (let m = 0; m < 4; m++) {
-              const cr = calCoords[k][m][0];
-              const cc = calCoords[k][m][1];
-              const dSq = (drCell - cr) * (drCell - cr) + (dcCell - cc) * (dcCell - cc);
-              const weight = 1.0 / (dSq + 12.0);
-              const rgb = calSamples[k][m];
-              wSum += weight;
-              rSum += rgb[0] * weight;
-              gSum += rgb[1] * weight;
-              bSum += rgb[2] * weight;
-            }
-            localProtos[k] = [rSum / wSum, gSum / wSum, bSum / wSum];
-          }
-          return localProtos;
-        },
-        false
-      );
-      if (decoded) return { frame: decoded, rotation: rot, mode: 'idw' };
-
-      // Attempt 3: Normalized chromaticity + luma prototypes (handles uneven brightness/exposure)
-      const chromaProtos = medianProtos.map(toChromaLuma);
-      decoded = classifyAndDecodeWithAmbiguityFlip(
-        dataSamples,
-        () => chromaProtos,
-        true
-      );
-      if (decoded) return { frame: decoded, rotation: rot, mode: 'chroma' };
     }
 
     return null;
   }
 
   /**
-   * Analyze a downsampled ImageData-like RGBA buffer.
-   * Returns:
-   *   {
-   *     detected: boolean,
-   *     corners: [{x,y}, {x,y}, {x,y}, {x,y}] | null,  // finder centers (TL,TR,BR,BL)
-   *     boardCorners: [{x,y} x4] | null,               // outer grid corners (0,0)-(16,16)
-   *     frame: DecodedFrame | null,
-   *     rotation: number | null,
-   *   }
+   * Analyze a downsampled ImageData RGBA buffer.
+   * Optional `hint` = { gridSize, colorCount, rotation } accelerates decoding once locked on.
    */
-  function analyzeImageRGBA(rgba, width, height) {
+  function analyzeImageRGBA(rgba, width, height, hint) {
     computeValueAndIntegral(rgba, width, height);
 
-    // Primary threshold pass (works for normal lighting), plus glare/low-contrast fallback pass
     const passes = [
       { ratio: 0.78, minDiff: 14 },
       { ratio: 0.86, minDiff: 8 },
@@ -776,55 +833,60 @@
     for (let p = 0; p < passes.length; p++) {
       adaptiveBinarize(width, height, passes[p].ratio, passes[p].minDiff);
       const clusters = detectFinderClusters(width, height);
-      const quads = selectBestQuads(clusters);
+      const quads = selectBestQuads(clusters, hint);
       if (quads.length === 0) continue;
 
       for (let q = 0; q < quads.length; q++) {
-        const corners = quads[q].corners;
-        const H = solveHomography(Protocol.FINDER_CENTERS, corners);
-        if (!H) continue;
+        const quad = quads[q];
+        const corners = quad.corners;
 
-        const boardCorners = [
-          projectPoint(H, 0, 0),
-          projectPoint(H, 16, 0),
-          projectPoint(H, 16, 16),
-          projectPoint(H, 0, 16),
-        ];
+        for (let gIdx = 0; gIdx < quad.candidateGridSizes.length; gIdx++) {
+          const gridSize = quad.candidateGridSizes[gIdx];
+          const spec = Protocol.getGridSpec(gridSize, 4);
+          const H = solveHomography(spec.finderCenters, corners);
+          if (!H) continue;
 
-        // Ensure interior sampling region is inside the image
-        let inBounds = true;
-        for (let b = 0; b < 4; b++) {
-          if (
-            boardCorners[b].x < -width * 0.1 ||
-            boardCorners[b].x > width * 1.1 ||
-            boardCorners[b].y < -height * 0.1 ||
-            boardCorners[b].y > height * 1.1
-          ) {
-            inBounds = false;
-            break;
+          const boardCorners = [
+            projectPoint(H, 0, 0),
+            projectPoint(H, gridSize, 0),
+            projectPoint(H, gridSize, gridSize),
+            projectPoint(H, 0, gridSize),
+          ];
+
+          let inBounds = true;
+          for (let b = 0; b < 4; b++) {
+            if (
+              boardCorners[b].x < -width * 0.1 ||
+              boardCorners[b].x > width * 1.1 ||
+              boardCorners[b].y < -height * 0.1 ||
+              boardCorners[b].y > height * 1.1
+            ) {
+              inBounds = false;
+              break;
+            }
           }
-        }
-        if (!inBounds) continue;
+          if (!inBounds) continue;
 
-        if (!bestDetected) {
-          bestDetected = { corners, boardCorners };
-        }
+          if (!bestDetected) {
+            bestDetected = { corners, boardCorners, gridSize };
+          }
 
-        const result = decodeFromHomography(rgba, width, height, H);
-        if (result) {
-          return {
-            detected: true,
-            corners,
-            boardCorners,
-            frame: result.frame,
-            rotation: result.rotation,
-            mode: result.mode,
-          };
+          const result = decodeFromHomography(rgba, width, height, H, gridSize, hint);
+          if (result) {
+            return {
+              detected: true,
+              corners,
+              boardCorners,
+              frame: result.frame,
+              gridSize: result.gridSize,
+              colorCount: result.colorCount,
+              rotation: result.rotation,
+              mode: result.mode,
+            };
+          }
         }
       }
 
-      // If we already found a strong quad in pass 0 (even if CRC failed e.g. mid-transition),
-      // skip expensive pass 1 when finder detection clearly succeeded.
       if (bestDetected) break;
     }
 
@@ -834,6 +896,8 @@
         corners: bestDetected.corners,
         boardCorners: bestDetected.boardCorners,
         frame: null,
+        gridSize: bestDetected.gridSize,
+        colorCount: null,
         rotation: null,
         mode: null,
       };
@@ -844,6 +908,8 @@
       corners: null,
       boardCorners: null,
       frame: null,
+      gridSize: null,
+      colorCount: null,
       rotation: null,
       mode: null,
     };

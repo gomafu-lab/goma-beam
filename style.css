@@ -1068,11 +1068,118 @@ button {
   user-select: none;
 }
 
+.checkbox-row--disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .checkbox-row input {
   width: 18px;
   height: 18px;
   accent-color: var(--send);
   flex-shrink: 0;
+}
+
+.image-meta-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.meta-counter--strong {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.preview-fallback {
+  margin: 0;
+  padding: 16px;
+  text-align: center;
+  font-size: 0.85rem;
+  color: var(--ink-muted);
+  line-height: 1.5;
+}
+
+/* ==========================================================================
+   Transfer Speed & Density Config
+   ========================================================================== */
+
+.transfer-config {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.speed-badge {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--send-soft);
+  color: var(--send);
+  font-size: 0.78rem;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.option-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.option-label {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+
+.choice-row {
+  display: grid;
+  gap: 8px;
+}
+
+.choice-row--2 {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.choice-row--3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.choice-btn {
+  padding: 8px 6px;
+  border-radius: var(--radius-sm);
+  border: 1.5px solid var(--border);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.choice-btn--active {
+  border-color: var(--send);
+  background: var(--send-soft);
+  color: var(--send);
+}
+
+.choice-btn__main {
+  font-size: 0.88rem;
+  font-weight: 800;
+  font-family: var(--font-mono);
+}
+
+.choice-btn__sub {
+  font-size: 0.7rem;
+  color: var(--ink-muted);
+}
+
+.choice-btn--active .choice-btn__sub {
+  color: var(--send);
 }
 
 .seek-row {
