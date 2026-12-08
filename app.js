@@ -112,9 +112,11 @@
   let currentScreen = 'home';
 
   const IMAGE_PRESETS = {
-    fast: { maxDim: 160, quality: 0.45, label: '縮小160px・強圧縮' },
-    standard: { maxDim: 240, quality: 0.55, label: '縮小240px・圧縮' },
-    high: { maxDim: 720, quality: 0.82, label: '縮小720px・軽圧縮' },
+    fast: { maxDim: 160, quality: 0.45, label: '160px・強圧縮' },
+    standard: { maxDim: 240, quality: 0.55, label: '240px・圧縮' },
+    high: { maxDim: 720, quality: 0.80, label: '720px・中圧縮' },
+    hd: { maxDim: 1280, quality: 0.86, label: '1280px・軽圧縮' },
+    fhd: { maxDim: 1920, quality: 0.92, label: '1920px・極軽圧縮' },
     raw: { raw: true, label: '無圧縮（元ファイルそのまま）' },
   };
 

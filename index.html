@@ -6,10 +6,10 @@
   <meta name="description" content="カラーグリッドとスマホカメラを使って、ネットワーク無しにテキストや画像を転送できるWebアプリ（Goma Beam）。">
   <meta name="theme-color" content="#F5F4F0">
   <title>Goma Beam — 光カラーグリッド転送</title>
-  <link rel="stylesheet" href="style.css?v=20261208-4">
-  <script defer src="protocol.js?v=20261208-4"></script>
-  <script defer src="vision.js?v=20261208-4"></script>
-  <script defer src="app.js?v=20261208-4"></script>
+  <link rel="stylesheet" href="style.css?v=20261208-5">
+  <script defer src="protocol.js?v=20261208-5"></script>
+  <script defer src="vision.js?v=20261208-5"></script>
+  <script defer src="app.js?v=20261208-5"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -175,15 +175,23 @@
               <div class="preset-grid">
                 <button type="button" class="preset-btn" data-preset="fast">
                   <span class="preset-btn__name">超軽量</span>
-                  <span class="preset-btn__spec">縮小160px・強圧縮</span>
+                  <span class="preset-btn__spec">160px・強圧縮</span>
                 </button>
                 <button type="button" class="preset-btn preset-btn--active" data-preset="standard">
                   <span class="preset-btn__name">標準</span>
-                  <span class="preset-btn__spec">縮小240px・圧縮</span>
+                  <span class="preset-btn__spec">240px・圧縮</span>
                 </button>
                 <button type="button" class="preset-btn" data-preset="high">
                   <span class="preset-btn__name">高画質</span>
-                  <span class="preset-btn__spec">縮小720px・軽圧縮</span>
+                  <span class="preset-btn__spec">720px・中圧縮</span>
+                </button>
+                <button type="button" class="preset-btn" data-preset="hd">
+                  <span class="preset-btn__name">高精細</span>
+                  <span class="preset-btn__spec">1280px・軽圧縮</span>
+                </button>
+                <button type="button" class="preset-btn" data-preset="fhd">
+                  <span class="preset-btn__name">フルHD級</span>
+                  <span class="preset-btn__spec">1920px・極軽圧縮</span>
                 </button>
                 <button type="button" class="preset-btn" data-preset="raw">
                   <span class="preset-btn__name">無圧縮（元データ）</span>
