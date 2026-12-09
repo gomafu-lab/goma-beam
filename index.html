@@ -3,13 +3,15 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="description" content="カラーグリッドとスマホカメラを使って、ネットワーク無しにテキストや画像を転送できるWebアプリ（Goma Beam）。">
+  <meta name="description" content="カラーグリッドや未知の文字（5×5グリフ）とスマホカメラを使って、ネットワーク無しにテキストや画像を転送できるWebアプリ（Goma Beam）。">
   <meta name="theme-color" content="#F5F4F0">
-  <title>Goma Beam — 光カラーグリッド転送</title>
-  <link rel="stylesheet" href="style.css?v=20261208-5">
-  <script defer src="protocol.js?v=20261208-5"></script>
-  <script defer src="vision.js?v=20261208-5"></script>
-  <script defer src="app.js?v=20261208-5"></script>
+  <title>Goma Beam — 光カラーグリッド＆未知の文字転送</title>
+  <link rel="stylesheet" href="style.css?v=20261209-6">
+  <script defer src="protocol.js?v=20261209-6"></script>
+  <script defer src="vision.js?v=20261209-6"></script>
+  <script defer src="glyph.js?v=20261209-6"></script>
+  <script defer src="glyph_vision.js?v=20261209-6"></script>
+  <script defer src="app.js?v=20261209-6"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -23,7 +25,7 @@
           <span class="bm-cell bm-w"></span>
         </div>
         <h1 class="home-title">Goma Beam</h1>
-        <p class="home-subtitle">カラーグリッドとカメラだけで、ネットワーク無しにテキストや画像を転送します。</p>
+        <p class="home-subtitle">カラーグリッドや「未知の文字」とカメラだけで、ネットワーク無しにテキストや画像を転送します。</p>
       </header>
 
       <section class="home-actions" aria-label="モード選択">
@@ -39,7 +41,7 @@
           </span>
           <span class="mode-btn__body">
             <span class="mode-btn__title">送信</span>
-            <span class="mode-btn__desc">テキスト・画像をカラーグリッドで画面に表示（高密度・8色・無圧縮対応）</span>
+            <span class="mode-btn__desc">カラーグリッド／未知の文字でテキスト・画像を画面に表示</span>
           </span>
           <span class="mode-btn__arrow" aria-hidden="true">→</span>
         </button>
@@ -56,7 +58,7 @@
           </span>
           <span class="mode-btn__body">
             <span class="mode-btn__title">受信</span>
-            <span class="mode-btn__desc">背面カメラでグリッド密度・色数を自動判別して復元</span>
+            <span class="mode-btn__desc">背面カメラで読み取ってテキスト・画像を復元</span>
           </span>
           <span class="mode-btn__arrow" aria-hidden="true">→</span>
         </button>
@@ -65,9 +67,9 @@
       <footer class="home-steps" aria-label="使い方">
         <h2 class="home-steps__heading">使い方の流れ</h2>
         <ol class="step-list">
-          <li><strong>送信側スマホ</strong>でテキストまたは画像を選び「送信開始」を押す</li>
-          <li>画面の明るさを上げて、カラーグリッドを表示したままにする</li>
-          <li><strong>受信側スマホ</strong>のカメラで四隅の黒い枠が入るように映す（密度・色数は自動検出）</li>
+          <li><strong>送信側スマホ</strong>で転送モードとテキスト／画像を選び「送信開始」を押す</li>
+          <li>画面の明るさを上げて、グリッドを表示したままにする</li>
+          <li><strong>受信側スマホ</strong>で同じ転送モードを選び、四隅の黒い枠が入るように映す</li>
         </ol>
       </footer>
     </main>
@@ -82,6 +84,31 @@
 
       <!-- 入力フォーム（送信停止中に表示） -->
       <div id="send-setup-panel" class="panel">
+        <!-- 最上位：転送方式選択（カラーグリッド / 未知の文字） -->
+        <div class="option-block">
+          <span class="option-label">転送方式</span>
+          <div class="segmented-tabs segmented-tabs--engine" role="tablist" aria-label="転送方式">
+            <button
+              id="tab-engine-color"
+              type="button"
+              class="seg-tab seg-tab--active"
+              role="tab"
+              aria-selected="true"
+            >
+              カラーグリッド
+            </button>
+            <button
+              id="tab-engine-glyph"
+              type="button"
+              class="seg-tab"
+              role="tab"
+              aria-selected="false"
+            >
+              未知の文字
+            </button>
+          </div>
+        </div>
+
         <!-- テキスト / 画像 モード切替 -->
         <div class="segmented-tabs" role="tablist" aria-label="送信データの種類">
           <button
@@ -208,42 +235,96 @@
           </div>
         </div>
 
-        <!-- 大容量・高速転送設定（グリッド密度・色数・フレーム間隔） -->
+        <!-- 転送設定（カラーグリッド / 未知の文字 で自動切替） -->
         <div class="transfer-config">
           <div class="field-header">
-            <span class="field-label">転送モード（速度・大容量設定）</span>
+            <span class="field-label">転送モード設定</span>
             <span id="send-speed-badge" class="speed-badge mono-value">110 B/秒</span>
           </div>
 
-          <div class="option-block">
-            <span class="option-label">グリッド密度</span>
-            <div class="choice-row choice-row--3" role="group" aria-label="グリッド密度">
-              <button type="button" class="choice-btn choice-btn--active" data-grid-size="16">
-                <span class="choice-btn__main">16×16</span>
-                <span class="choice-btn__sub">安定・標準</span>
-              </button>
-              <button type="button" class="choice-btn" data-grid-size="24">
-                <span class="choice-btn__main">24×24</span>
-                <span class="choice-btn__sub">高速 約3.4倍</span>
-              </button>
-              <button type="button" class="choice-btn" data-grid-size="32">
-                <span class="choice-btn__main">32×32</span>
-                <span class="choice-btn__sub">大容量 約6.8倍</span>
-              </button>
+          <!-- カラーグリッド用オプション（既存そのまま） -->
+          <div id="color-grid-options" class="option-stack">
+            <div class="option-block">
+              <span class="option-label">グリッド密度</span>
+              <div class="choice-row choice-row--3" role="group" aria-label="グリッド密度">
+                <button type="button" class="choice-btn choice-btn--active" data-grid-size="16">
+                  <span class="choice-btn__main">16×16</span>
+                  <span class="choice-btn__sub">安定・標準</span>
+                </button>
+                <button type="button" class="choice-btn" data-grid-size="24">
+                  <span class="choice-btn__main">24×24</span>
+                  <span class="choice-btn__sub">高速 約3.4倍</span>
+                </button>
+                <button type="button" class="choice-btn" data-grid-size="32">
+                  <span class="choice-btn__main">32×32</span>
+                  <span class="choice-btn__sub">大容量 約6.8倍</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="option-block">
+              <span class="option-label">色数（1マスあたりの情報量）</span>
+              <div class="choice-row choice-row--2" role="group" aria-label="色数">
+                <button type="button" class="choice-btn choice-btn--active" data-color-count="4">
+                  <span class="choice-btn__main">4色 (2bit)</span>
+                  <span class="choice-btn__sub">読み取り安定</span>
+                </button>
+                <button type="button" class="choice-btn" data-color-count="8">
+                  <span class="choice-btn__main">8色 (3bit)</span>
+                  <span class="choice-btn__sub">高速 約1.5倍</span>
+                </button>
+              </div>
             </div>
           </div>
 
-          <div class="option-block">
-            <span class="option-label">色数（1マスあたりの情報量）</span>
-            <div class="choice-row choice-row--2" role="group" aria-label="色数">
-              <button type="button" class="choice-btn choice-btn--active" data-color-count="4">
-                <span class="choice-btn__main">4色 (2bit)</span>
-                <span class="choice-btn__sub">読み取り安定</span>
-              </button>
-              <button type="button" class="choice-btn" data-color-count="8">
-                <span class="choice-btn__main">8色 (3bit)</span>
-                <span class="choice-btn__sub">高速 約1.5倍</span>
-              </button>
+          <!-- 未知の文字モード用オプション（新規追加） -->
+          <div id="glyph-mode-options" class="option-stack" hidden>
+            <div class="option-block">
+              <span class="option-label">グリッドサイズ（1文字10bit・5×5ドット）</span>
+              <div class="choice-row choice-row--3" role="group" aria-label="未知の文字グリッドサイズ">
+                <button type="button" class="choice-btn" data-glyph-size="5">
+                  <span class="choice-btn__main">5×5</span>
+                  <span class="choice-btn__sub">超安定</span>
+                </button>
+                <button type="button" class="choice-btn" data-glyph-size="8">
+                  <span class="choice-btn__main">8×8</span>
+                  <span class="choice-btn__sub">安定</span>
+                </button>
+                <button type="button" class="choice-btn choice-btn--active" data-glyph-size="10">
+                  <span class="choice-btn__main">10×10</span>
+                  <span class="choice-btn__sub">標準</span>
+                </button>
+                <button type="button" class="choice-btn" data-glyph-size="12">
+                  <span class="choice-btn__main">12×12</span>
+                  <span class="choice-btn__sub">高速</span>
+                </button>
+                <button type="button" class="choice-btn" data-glyph-size="16">
+                  <span class="choice-btn__main">16×16</span>
+                  <span class="choice-btn__sub">高密度</span>
+                </button>
+                <button type="button" class="choice-btn" data-glyph-size="20">
+                  <span class="choice-btn__main">20×20</span>
+                  <span class="choice-btn__sub">最大密度</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="option-block">
+              <span class="option-label">色の併用（付加ビット・色不可時は形のみで継続）</span>
+              <div class="choice-row choice-row--3" role="group" aria-label="未知の文字の色設定">
+                <button type="button" class="choice-btn choice-btn--active" data-glyph-color="0">
+                  <span class="choice-btn__main">色なし</span>
+                  <span class="choice-btn__sub">白黒・標準</span>
+                </button>
+                <button type="button" class="choice-btn" data-glyph-color="4">
+                  <span class="choice-btn__main">4色</span>
+                  <span class="choice-btn__sub">+2bit 付加</span>
+                </button>
+                <button type="button" class="choice-btn" data-glyph-color="8">
+                  <span class="choice-btn__main">8色</span>
+                  <span class="choice-btn__sub">+3bit 付加</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -266,7 +347,7 @@
               <button id="btn-interval-inc" type="button" class="step-btn" aria-label="間隔を50ms長くする">+50</button>
             </div>
             <p id="send-mode-hint" class="field-hint">
-              受信側はグリッド密度と色数を自動判別します。高密度・8色ほど近距離＆高輝度が有効です。
+              受信側はグリッド密度と色数を自動判別します。
             </p>
           </div>
         </div>
@@ -283,16 +364,16 @@
         <div class="grid-frame">
           <canvas
             id="send-grid-canvas"
-            width="720"
-            height="720"
-            aria-label="送信中のカラーグリッド"
+            width="840"
+            height="840"
+            aria-label="送信中のデータグリッド"
           ></canvas>
         </div>
 
         <div class="send-hud">
           <div class="send-hud__row">
             <div>
-              <span class="hud-label">再生フレーム（ループ）</span>
+              <span id="send-frame-role-label" class="hud-label">再生フレーム（ループ）</span>
               <div id="send-frame-counter" class="hud-counter mono-value">1 / 1</div>
             </div>
             <div class="hud-right">
@@ -341,9 +422,14 @@
 
           <p class="tip-banner">画面の明るさを最大にし、受信側スマホに正面から向けてください。</p>
 
-          <button id="btn-stop-send" type="button" class="secondary-btn secondary-btn--danger">
-            送信を停止
-          </button>
+          <div class="send-action-row">
+            <button id="btn-toggle-fullscreen" type="button" class="secondary-btn">
+              全画面表示
+            </button>
+            <button id="btn-stop-send" type="button" class="secondary-btn secondary-btn--danger">
+              送信を停止
+            </button>
+          </div>
         </div>
       </div>
     </section>
@@ -355,6 +441,45 @@
         <h2 class="topbar__title">受信</h2>
         <button id="btn-receive-reset" type="button" class="topbar-action-btn">リセット</button>
       </header>
+
+      <!-- 受信モード切替バー（カラーグリッド / 未知の文字） -->
+      <div class="receive-mode-bar">
+        <div class="segmented-tabs segmented-tabs--receive" role="tablist" aria-label="受信モード">
+          <button
+            id="tab-rx-color"
+            type="button"
+            class="seg-tab seg-tab--active"
+            role="tab"
+            aria-selected="true"
+          >
+            カラーグリッド
+          </button>
+          <button
+            id="tab-rx-glyph"
+            type="button"
+            class="seg-tab"
+            role="tab"
+            aria-selected="false"
+          >
+            未知の文字
+          </button>
+        </div>
+
+        <!-- 未知の文字モード時のみ表示：グリッドサイズ自動／手動選択 -->
+        <div id="rx-glyph-controls" class="rx-glyph-bar" hidden>
+          <label for="rx-glyph-size-select" class="rx-glyph-bar__label">グリッド</label>
+          <select id="rx-glyph-size-select" class="compact-select">
+            <option value="auto" selected>自動（先頭フレーム）</option>
+            <option value="5">手動 5×5</option>
+            <option value="8">手動 8×8</option>
+            <option value="10">手動 10×10</option>
+            <option value="12">手動 12×12</option>
+            <option value="16">手動 16×16</option>
+            <option value="20">手動 20×20</option>
+          </select>
+          <span id="rx-glyph-param-pill" class="param-pill mono-value">先頭フレーム待機</span>
+        </div>
+      </div>
 
       <!-- カメラ映像 + 検出オーバーレイ -->
       <div id="camera-section" class="camera-stage">

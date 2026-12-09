@@ -1196,6 +1196,100 @@ button {
   flex: 1;
 }
 
+.option-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.send-action-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+/* Fullscreen transmission mode (works with both Fullscreen API & CSS fallback) */
+.send-stage--fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: #0d0e11;
+  padding: env(safe-area-inset-top, 10px) 10px env(safe-area-inset-bottom, 12px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  overflow-y: auto;
+}
+
+.send-stage--fullscreen .grid-frame {
+  max-width: min(96vw, 76dvh);
+  padding: 6px;
+  background: #0d0e11;
+  box-shadow: none;
+}
+
+.send-stage--fullscreen #send-grid-canvas {
+  max-width: min(94vw, 74dvh);
+}
+
+.send-stage--fullscreen .send-hud {
+  width: 100%;
+  max-width: 440px;
+}
+
+/* Receiver Mode & Glyph Control Bar */
+.receive-mode-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.segmented-tabs--receive .seg-tab--active {
+  color: var(--receive);
+}
+
+.rx-glyph-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.rx-glyph-bar__label {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.compact-select {
+  min-height: 36px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--ink);
+  flex: 1;
+  min-width: 0;
+}
+
+.param-pill {
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: var(--receive-soft);
+  color: var(--receive);
+  font-size: 0.72rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
 /* Narrow phones */
 @media (max-width: 360px) {
   .app-shell {
@@ -1207,7 +1301,8 @@ button {
     padding: 16px 14px;
   }
 
-  .result-actions {
+  .result-actions,
+  .send-action-row {
     grid-template-columns: 1fr;
   }
 }

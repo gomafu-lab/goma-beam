@@ -1,15 +1,18 @@
 /**
  * Goma Beam — Application Controller
  * Supports:
- *  - Text & Image (Compressed presets + True 100% Lossless Raw File Passthrough)
- *  - Multi-density grids (16x16, 24x24, 32x32) and multi-color modes (4 colors, 8 colors)
- *  - Automatic density/color detection and real-time throughput display on Receiver
+ *  - Transfer Engine 1: Color Grid (16/24/32 x 4/8 colors) — unchanged existing mode
+ *  - Transfer Engine 2: Unknown Script / Glyph (5x5 dots, 1,024 glyphs, 5..20 grid, 0/4/8 colors)
+ *  - Text & Image (6 presets including True 100% Lossless Raw File Passthrough)
+ *  - Wake Lock, Fullscreen playback, Seek bar, Real-time throughput & erasure stats
  */
 (function () {
   'use strict';
 
   const Protocol = window.GomaProtocol;
   const Vision = window.GomaVision;
+  const Glyph = window.GomaGlyph;
+  const GlyphVision = window.GomaGlyphVision;
 
   // =========================================================================
   // DOM References
@@ -29,6 +32,10 @@
   const wakeLockBadge = document.getElementById('wakelock-badge');
   const sendSetupPanel = document.getElementById('send-setup-panel');
   const sendActivePanel = document.getElementById('send-active-panel');
+  const tabEngineColor = document.getElementById('tab-engine-color');
+  const tabEngineGlyph = document.getElementById('tab-engine-glyph');
+  const colorGridOptions = document.getElementById('color-grid-options');
+  const glyphModeOptions = document.getElementById('glyph-mode-options');
   const tabSendText = document.getElementById('tab-send-text');
   const tabSendImage = document.getElementById('tab-send-image');
   const sendModeText = document.getElementById('send-mode-text');
@@ -50,6 +57,8 @@
   const presetButtons = Array.from(document.querySelectorAll('.preset-btn'));
   const gridSizeButtons = Array.from(document.querySelectorAll('[data-grid-size]'));
   const colorCountButtons = Array.from(document.querySelectorAll('[data-color-count]'));
+  const glyphSizeButtons = Array.from(document.querySelectorAll('[data-glyph-size]'));
+  const glyphColorButtons = Array.from(document.querySelectorAll('[data-glyph-color]'));
   const sendSpeedBadge = document.getElementById('send-speed-badge');
   const sendModeHint = document.getElementById('send-mode-hint');
   const sendIntervalRange = document.getElementById('send-interval-range');
@@ -58,8 +67,10 @@
   const btnIntervalInc = document.getElementById('btn-interval-inc');
   const sendErrorMsg = document.getElementById('send-error-msg');
   const btnStartSend = document.getElementById('btn-start-send');
+  const btnToggleFullscreen = document.getElementById('btn-toggle-fullscreen');
   const btnStopSend = document.getElementById('btn-stop-send');
   const sendGridCanvas = document.getElementById('send-grid-canvas');
+  const sendFrameRoleLabel = document.getElementById('send-frame-role-label');
   const sendFrameCounter = document.getElementById('send-frame-counter');
   const sendTypeLabel = document.getElementById('send-type-label');
   const sendByteSummary = document.getElementById('send-byte-summary');
@@ -76,6 +87,11 @@
   // Receive
   const btnReceiveBack = document.getElementById('btn-receive-back');
   const btnReceiveReset = document.getElementById('btn-receive-reset');
+  const tabRxColor = document.getElementById('tab-rx-color');
+  const tabRxGlyph = document.getElementById('tab-rx-glyph');
+  const rxGlyphControls = document.getElementById('rx-glyph-controls');
+  const rxGlyphSizeSelect = document.getElementById('rx-glyph-size-select');
+  const rxGlyphParamPill = document.getElementById('rx-glyph-param-pill');
   const cameraSection = document.getElementById('camera-section');
   const cameraVideo = document.getElementById('camera-video');
   const cameraOverlay = document.getElementById('camera-overlay');
@@ -124,11 +140,15 @@
   const INTERVAL_MIN = 100;
   const INTERVAL_MAX = 1000;
   const INTERVAL_STEP = 50;
+  let sendEngine = 'color'; // 'color' | 'glyph'
   let sendMode = 'text'; // 'text' | 'image'
-  let sendGridSize = 16; // 16 | 24 | 32
-  let sendColorCount = 4; // 4 | 8
+  let sendGridSize = 16; // Color Grid: 16 | 24 | 32
+  let sendColorCount = 4; // Color Grid: 4 | 8
+  let sendGlyphSize = 10; // Unknown Script: 5 | 8 | 10 | 12 | 16 | 20
+  let sendGlyphColor = 0; // Unknown Script: 0 | 4 | 8
   let sendIntervalMs = 300;
   let isSending = false;
+  let isFullscreenStage = false;
   let sendPayload = null;
   let sendFrameIdx = 0;
   let sendTimerId = null;
@@ -142,24 +162,39 @@
   let compressJobId = 0;
 
   // Receiver state
-  const ANALYSIS_MAX_DIM = 560; // Resolves 16x16, 24x24, and 32x32 cleanly on Android Chrome
-  const SCAN_MIN_INTERVAL_MS = 60; // ~16fps analysis ceiling
+  const ANALYSIS_MAX_DIM_COLOR = 560;
+  const ANALYSIS_MAX_DIM_GLYPH = 720; // Higher resolution for 5x5 dot extraction up to 20x20
+  const SCAN_MIN_INTERVAL_MS = 60;
   const BUCKET_MAP_THRESHOLD = 800;
   const BUCKET_MAP_COUNT = 200;
   const analysisCanvas = document.createElement('canvas');
   const analysisCtx = analysisCanvas.getContext('2d', { willReadFrequently: true });
   const overlayCtx = cameraOverlay.getContext('2d');
 
+  let rxEngine = 'color'; // 'color' | 'glyph'
+  let rxGlyphManualSize = null; // null = auto, or 5|8|10|12|16|20
   let mediaStream = null;
   let scanRafId = null;
   let lastScanTime = 0;
+
+  // Active reception session state (shared UI, populated by either Color Grid or Glyph)
   let activeSessionId = null;
   let activePayloadType = null; // 'text' | 'file'
-  let activeTotalFrames = 0;
+  let activeTotalUnits = 0; // frames (color) or blocks (glyph)
   let activeGridSize = null;
   let activeColorCount = null;
-  let lockedHint = null; // { gridSize, colorCount, rotation }
-  let receivedFrames = new Map();
+  let lockedHint = null; // Color Grid hint: { gridSize, colorCount, rotation }
+
+  // Glyph-specific receiver state
+  let rxGlyphMeta = null; // Decoded 10x10 Meta Frame
+  let rxGlyphHintRot = null;
+  let rxGlyphLastErasures = 0;
+  let rxGlyphTotalErasures = 0;
+  let rxGlyphColorBoosts = 0;
+  let rxGlyphColorFallback = false;
+  let rxGlyphLastFrameSize = null;
+
+  let receivedUnits = new Map();
   let receivedUniqueBytes = 0;
   let sessionStartTime = 0;
   let frameDotElements = [];
@@ -171,7 +206,7 @@
   let crcMissCount = 0;
   let isCompleted = false;
   let completedText = '';
-  let completedFile = null; // { blob, mimeType, fileName, totalBytes }
+  let completedFile = null;
   let receivedImageObjectUrl = null;
   let lastLockTimestamp = 0;
 
@@ -206,6 +241,12 @@
     const hr = Math.floor(min / 60);
     const remMin = min % 60;
     return remMin > 0 ? `約${hr}時間${remMin}分` : `約${hr}時間`;
+  }
+
+  function glyphColorLabel(colorCount) {
+    if (colorCount === 4) return '4色(+2bit)';
+    if (colorCount === 8) return '8色(+3bit)';
+    return '色なし';
   }
 
   function makeTimestampName(ext) {
@@ -262,7 +303,7 @@
   }
 
   // =========================================================================
-  // Wake Lock API
+  // Wake Lock API & Fullscreen
   // =========================================================================
   async function requestWakeLock() {
     if (!('wakeLock' in navigator) || !navigator.wakeLock) {
@@ -295,6 +336,43 @@
     }
   }
 
+  let nativeFullscreenEntered = false;
+
+  function setFullscreenStage(enable) {
+    isFullscreenStage = !!enable;
+    sendActivePanel.classList.toggle('send-stage--fullscreen', isFullscreenStage);
+    btnToggleFullscreen.textContent = isFullscreenStage ? '全画面を終了' : '全画面表示';
+
+    if (isFullscreenStage) {
+      nativeFullscreenEntered = false;
+      if (sendActivePanel.requestFullscreen) {
+        sendActivePanel.requestFullscreen().then(() => {
+          if (document.fullscreenElement === sendActivePanel) {
+            nativeFullscreenEntered = true;
+          }
+        }).catch(() => {
+          nativeFullscreenEntered = false;
+        });
+      }
+    } else {
+      nativeFullscreenEntered = false;
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      }
+    }
+  }
+
+  document.addEventListener('fullscreenchange', () => {
+    if (document.fullscreenElement === sendActivePanel) {
+      nativeFullscreenEntered = true;
+    } else if (!document.fullscreenElement && nativeFullscreenEntered && isFullscreenStage) {
+      nativeFullscreenEntered = false;
+      isFullscreenStage = false;
+      sendActivePanel.classList.remove('send-stage--fullscreen');
+      btnToggleFullscreen.textContent = '全画面表示';
+    }
+  });
+
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       if (currentScreen === 'send' && isSending && !wakeLockSentinel) {
@@ -311,29 +389,75 @@
   });
 
   // =========================================================================
-  // Sender Controller (Text & Image + Multi-Density / Multi-Color)
+  // Sender Controller (Color Grid + Unknown Script)
   // =========================================================================
   const textEncoder = new TextEncoder();
 
-  function getCurrentSpec() {
-    return Protocol.getGridSpec(sendGridSize, sendColorCount);
+  function setSendEngine(engine) {
+    sendEngine = engine === 'glyph' ? 'glyph' : 'color';
+    const isGlyph = sendEngine === 'glyph';
+
+    tabEngineColor.classList.toggle('seg-tab--active', !isGlyph);
+    tabEngineColor.setAttribute('aria-selected', String(!isGlyph));
+    tabEngineGlyph.classList.toggle('seg-tab--active', isGlyph);
+    tabEngineGlyph.setAttribute('aria-selected', String(isGlyph));
+
+    colorGridOptions.hidden = isGlyph;
+    glyphModeOptions.hidden = !isGlyph;
+    showSendError('');
+
+    updateTransferSpeedUI();
+    updateSendMeta();
+    updatePreparedImageMeta();
+  }
+
+  function getActiveBytesPerFrame() {
+    if (sendEngine === 'glyph') {
+      const spec = Glyph.getGlyphSpec(sendGlyphSize, sendGlyphColor);
+      return {
+        shapeBytes: spec.shapeFramePayloadBytes,
+        effectiveBytes: spec.effectiveBytesWithColor,
+        spec,
+      };
+    }
+    const spec = Protocol.getGridSpec(sendGridSize, sendColorCount);
+    return {
+      shapeBytes: spec.maxPayloadBytes,
+      effectiveBytes: spec.maxPayloadBytes,
+      spec,
+    };
   }
 
   function updateTransferSpeedUI() {
-    const spec = getCurrentSpec();
-    const bytesPerSec = (spec.maxPayloadBytes * 1000) / sendIntervalMs;
+    const info = getActiveBytesPerFrame();
+    const bytesPerSec = (info.effectiveBytes * 1000) / sendIntervalMs;
     const kbps = ((bytesPerSec * 8) / 1000).toFixed(1);
     sendSpeedBadge.textContent = `理論 ${formatSpeed(bytesPerSec)} (${kbps} kbps)`;
 
+    if (sendEngine === 'glyph') {
+      const spec = info.spec;
+      if (sendGlyphColor > 0 && spec.colorPayloadActive) {
+        sendModeHint.textContent =
+          `未知の文字 ${sendGlyphSize}×${sendGlyphSize}・${glyphColorLabel(sendGlyphColor)}（形${spec.shapeFramePayloadBytes}B＋色${spec.blockSize}B/枚）: 先頭フレームは10×10白黒で設定を自動伝達します。`;
+      } else if (sendGlyphColor > 0) {
+        sendModeHint.textContent =
+          `未知の文字 ${sendGlyphSize}×${sendGlyphSize}・${glyphColorLabel(sendGlyphColor)}（${spec.shapeFramePayloadBytes}B/枚）: 5×5ではマス数が少ないため色ビットは主に校正用になります。8×8以上で色付加ビットが有効になります。`;
+      } else {
+        sendModeHint.textContent =
+          `未知の文字 ${sendGlyphSize}×${sendGlyphSize}・色なし（${spec.shapeFramePayloadBytes}B/枚）: 1文字10bitの5×5ドット文字で色かぶりに強く、先頭フレーム(10×10)で受信側を自動設定します。`;
+      }
+      return;
+    }
+
     if (sendGridSize === 32 || sendColorCount === 8) {
       sendModeHint.textContent =
-        `${sendGridSize}×${sendGridSize}・${sendColorCount}色（${spec.maxPayloadBytes}B/枚）: 高速転送モードです。スマホを近づけ、画面輝度を最大＆反射を避けて映してください。`;
+        `${sendGridSize}×${sendGridSize}・${sendColorCount}色（${info.shapeBytes}B/枚）: 高速転送モードです。スマホを近づけ、画面輝度を最大＆反射を避けて映してください。`;
     } else if (sendGridSize === 24) {
       sendModeHint.textContent =
-        `24×24・4色（${spec.maxPayloadBytes}B/枚）: 速度と読み取りやすさのバランスが良いおすすめ設定です。`;
+        `24×24・4色（${info.shapeBytes}B/枚）: 速度と読み取りやすさのバランスが良いおすすめ設定です。`;
     } else {
       sendModeHint.textContent =
-        `16×16・4色（${spec.maxPayloadBytes}B/枚）: 最も読み取りやすい標準モードです。受信側は設定不要で自動認識します。`;
+        `16×16・4色（${info.shapeBytes}B/枚）: 最も読み取りやすい標準モードです。受信側は設定不要で自動認識します。`;
     }
   }
 
@@ -351,6 +475,26 @@
     sendColorCount = colors;
     colorCountButtons.forEach((btn) =>
       btn.classList.toggle('choice-btn--active', Number(btn.dataset.colorCount) === colors)
+    );
+    updateTransferSpeedUI();
+    updateSendMeta();
+    updatePreparedImageMeta();
+  }
+
+  function setSendGlyphSize(size) {
+    sendGlyphSize = size;
+    glyphSizeButtons.forEach((btn) =>
+      btn.classList.toggle('choice-btn--active', Number(btn.dataset.glyphSize) === size)
+    );
+    updateTransferSpeedUI();
+    updateSendMeta();
+    updatePreparedImageMeta();
+  }
+
+  function setSendGlyphColor(colors) {
+    sendGlyphColor = colors;
+    glyphColorButtons.forEach((btn) =>
+      btn.classList.toggle('choice-btn--active', Number(btn.dataset.glyphColor) === colors)
     );
     updateTransferSpeedUI();
     updateSendMeta();
@@ -377,10 +521,14 @@
       sendMetaInfo.textContent = '0 バイト / 0 フレーム';
       return;
     }
-    const spec = getCurrentSpec();
+    const info = getActiveBytesPerFrame();
     const byteLen = textEncoder.encode(text).length;
-    const frames = Math.max(1, Math.ceil(byteLen / spec.maxPayloadBytes));
-    sendMetaInfo.textContent = `${byteLen.toLocaleString()} バイト / ${frames.toLocaleString()} フレーム`;
+    const dataFrames = Math.max(1, Math.ceil(byteLen / info.shapeBytes));
+    if (sendEngine === 'glyph') {
+      sendMetaInfo.textContent = `${byteLen.toLocaleString()} B / ${dataFrames.toLocaleString()}枚 (+設定1)`;
+    } else {
+      sendMetaInfo.textContent = `${byteLen.toLocaleString()} バイト / ${dataFrames.toLocaleString()} フレーム`;
+    }
   }
 
   function updateGrayscaleOptionState() {
@@ -394,14 +542,15 @@
 
   function updatePreparedImageMeta() {
     if (!preparedImage) return;
-    const spec = getCurrentSpec();
+    const info = getActiveBytesPerFrame();
     const overhead = Protocol.estimateFileEnvelopeOverhead(
       preparedImage.mimeType,
       preparedImage.fileName
     );
     const totalPayloadBytes = overhead + preparedImage.bytes.length;
-    const totalFrames = Math.max(1, Math.ceil(totalPayloadBytes / spec.maxPayloadBytes));
-    const dur = formatDuration(totalFrames, sendIntervalMs);
+    const totalFrames = Math.max(1, Math.ceil(totalPayloadBytes / info.shapeBytes));
+    const displayFrames = sendEngine === 'glyph' ? totalFrames + 1 : totalFrames;
+    const dur = formatDuration(displayFrames, sendIntervalMs);
 
     const dims = preparedImage.width && preparedImage.height
       ? `${preparedImage.width}×${preparedImage.height} `
@@ -415,17 +564,15 @@
         `元 ${formatBytes(preparedImage.origBytes)} → 圧縮後 ${formatBytes(preparedImage.bytes.length)} (${dims}${preparedImage.formatLabel}・縮小/圧縮あり)`;
     }
 
-    sendImageTransferMeta.textContent =
-      `${totalFrames.toLocaleString()} フレーム（${sendGridSize}×${sendGridSize}・${sendColorCount}色 / 1周 ${dur}）`;
+    if (sendEngine === 'glyph') {
+      sendImageTransferMeta.textContent =
+        `${totalFrames.toLocaleString()} フレーム（未知の文字 ${sendGlyphSize}×${sendGlyphSize}・${glyphColorLabel(sendGlyphColor)} / 1周 ${dur}）`;
+    } else {
+      sendImageTransferMeta.textContent =
+        `${totalFrames.toLocaleString()} フレーム（${sendGridSize}×${sendGridSize}・${sendColorCount}色 / 1周 ${dur}）`;
+    }
 
-    if (preparedImage.isRaw && (sendGridSize === 16 || sendColorCount === 4) && preparedImage.bytes.length >= 100 * 1024) {
-      const fastSpec = Protocol.getGridSpec(32, 8);
-      const fastFrames = Math.max(1, Math.ceil(totalPayloadBytes / fastSpec.maxPayloadBytes));
-      const fastDur = formatDuration(fastFrames, 200);
-      sendImageNote.textContent =
-        `元ファイルを一切圧縮せずそのまま送ります。下の転送モードを「32×32・8色・200ms」にすると 1周 ${fastDur} まで短縮できます。`;
-      sendImageNote.hidden = false;
-    } else if (preparedImage.isRaw) {
+    if (preparedImage.isRaw) {
       sendImageNote.textContent =
         '元ファイルの生バイナリを1バイトも変更せずそのまま送信します（受信側も元ファイル名・元形式のまま保存可能）。';
       sendImageNote.hidden = false;
@@ -485,7 +632,6 @@
     showSendError('');
 
     try {
-      // ===== 1. True Lossless Raw Mode (0% modification, never re-compresses!) =====
       if (preset.raw) {
         const buf = await selectedImageFile.arrayBuffer();
         if (jobId !== compressJobId) return;
@@ -495,7 +641,6 @@
           throw new Error('選択されたファイルが空です。');
         }
 
-        // Try reading pixel dimensions for display only (non-fatal if HEIC/RAW etc.)
         let width = 0;
         let height = 0;
         let previewable = true;
@@ -538,7 +683,6 @@
         return;
       }
 
-      // ===== 2. Compressed Preset Mode (Explicit Resize + WebP/JPEG Compression) =====
       const img = await loadImageFromFile(selectedImageFile);
       if (jobId !== compressJobId) return;
 
@@ -636,11 +780,25 @@
   function renderCurrentSendFrame() {
     if (!isSending || !sendPayload) return;
     const frame = sendPayload.getFrame(sendFrameIdx);
-    Protocol.renderFrameToCanvas(sendGridCanvas, frame);
-
-    const displayIndex = sendFrameIdx + 1;
     const total = sendPayload.totalFrames;
-    sendFrameCounter.textContent = `${displayIndex.toLocaleString()} / ${total.toLocaleString()}`;
+    const displayIndex = sendFrameIdx + 1;
+
+    if (sendPayload.isGlyphStream) {
+      Glyph.renderGlyphFrameToCanvas(sendGridCanvas, frame);
+      if (frame.isMeta) {
+        sendFrameRoleLabel.textContent = '先頭設定フレーム (固定 10×10・白黒)';
+        sendFrameCounter.textContent = `設定 (${displayIndex} / ${total})`;
+      } else {
+        sendFrameRoleLabel.textContent = '未知の文字データ（ループ再生）';
+        sendFrameCounter.textContent =
+          `${(frame.index + 1).toLocaleString()} / ${sendPayload.totalDataFrames.toLocaleString()}`;
+      }
+    } else {
+      Protocol.renderFrameToCanvas(sendGridCanvas, frame);
+      sendFrameRoleLabel.textContent = '再生フレーム（ループ）';
+      sendFrameCounter.textContent = `${displayIndex.toLocaleString()} / ${total.toLocaleString()}`;
+    }
+
     sendProgressFill.style.width = `${(displayIndex / total) * 100}%`;
     if (!sendSeekRow.hidden) {
       sendSeekRange.value = String(sendFrameIdx);
@@ -681,45 +839,89 @@
 
   function startSending() {
     showSendError('');
-    const streamOpts = { gridSize: sendGridSize, colorCount: sendColorCount };
-    const modeTag = `${sendGridSize}×${sendGridSize}・${sendColorCount}色`;
 
-    if (sendMode === 'text') {
-      const text = sendTextInput.value;
-      if (text.length === 0) {
-        showSendError('送信するテキストを入力してください。');
-        sendTextInput.focus();
-        return;
+    if (sendEngine === 'glyph') {
+      const glyphOpts = { gridSize: sendGlyphSize, colorCount: sendGlyphColor };
+      const modeTag = `未知の文字 ${sendGlyphSize}×${sendGlyphSize}・${glyphColorLabel(sendGlyphColor)}`;
+
+      if (sendMode === 'text') {
+        const text = sendTextInput.value;
+        if (text.length === 0) {
+          showSendError('送信するテキストを入力してください。');
+          sendTextInput.focus();
+          return;
+        }
+        try {
+          sendPayload = Glyph.createGlyphTextStream(text, glyphOpts);
+        } catch (err) {
+          showSendError(err.message || 'データのエンコードに失敗しました。');
+          return;
+        }
+        sendTypeLabel.textContent = `テキスト (${modeTag})`;
+        sendByteSummary.textContent =
+          `${formatBytes(sendPayload.totalBytes)}（データ${sendPayload.totalDataFrames.toLocaleString()}枚）`;
+      } else {
+        if (!preparedImage) {
+          showSendError('送信する画像を選択してください。');
+          return;
+        }
+        try {
+          sendPayload = Glyph.createGlyphFileStream(
+            preparedImage.bytes,
+            preparedImage.mimeType,
+            preparedImage.fileName,
+            glyphOpts
+          );
+        } catch (err) {
+          showSendError(err.message || '画像データのエンコードに失敗しました。');
+          return;
+        }
+        const kind = preparedImage.isRaw ? '無圧縮' : '圧縮済';
+        sendTypeLabel.textContent = `画像・${kind} (${modeTag})`;
+        sendByteSummary.textContent =
+          `${formatBytes(preparedImage.bytes.length)}（データ${sendPayload.totalDataFrames.toLocaleString()}枚）`;
       }
-      try {
-        sendPayload = Protocol.createTextStream(text, streamOpts);
-      } catch (err) {
-        showSendError(err.message || 'データのエンコードに失敗しました。');
-        return;
-      }
-      sendTypeLabel.textContent = `テキスト (${modeTag})`;
-      sendByteSummary.textContent =
-        `${formatBytes(sendPayload.totalBytes)}（${sendPayload.totalFrames.toLocaleString()}枚）`;
     } else {
-      if (!preparedImage) {
-        showSendError('送信する画像を選択してください。');
-        return;
+      const streamOpts = { gridSize: sendGridSize, colorCount: sendColorCount };
+      const modeTag = `${sendGridSize}×${sendGridSize}・${sendColorCount}色`;
+
+      if (sendMode === 'text') {
+        const text = sendTextInput.value;
+        if (text.length === 0) {
+          showSendError('送信するテキストを入力してください。');
+          sendTextInput.focus();
+          return;
+        }
+        try {
+          sendPayload = Protocol.createTextStream(text, streamOpts);
+        } catch (err) {
+          showSendError(err.message || 'データのエンコードに失敗しました。');
+          return;
+        }
+        sendTypeLabel.textContent = `テキスト (${modeTag})`;
+        sendByteSummary.textContent =
+          `${formatBytes(sendPayload.totalBytes)}（${sendPayload.totalFrames.toLocaleString()}枚）`;
+      } else {
+        if (!preparedImage) {
+          showSendError('送信する画像を選択してください。');
+          return;
+        }
+        try {
+          sendPayload = Protocol.createFileStream(
+            preparedImage.bytes,
+            preparedImage.mimeType,
+            preparedImage.fileName,
+            streamOpts
+          );
+        } catch (err) {
+          showSendError(err.message || '画像データのエンコードに失敗しました。');
+          return;
+        }
+        const kind = preparedImage.isRaw ? '無圧縮' : '圧縮済';
+        sendTypeLabel.textContent = `画像・${kind} (${modeTag})`;
+        sendByteSummary.textContent =
+          `${formatBytes(preparedImage.bytes.length)}（${sendPayload.totalFrames.toLocaleString()}枚）`;
       }
-      try {
-        sendPayload = Protocol.createFileStream(
-          preparedImage.bytes,
-          preparedImage.mimeType,
-          preparedImage.fileName,
-          streamOpts
-        );
-      } catch (err) {
-        showSendError(err.message || '画像データのエンコードに失敗しました。');
-        return;
-      }
-      const kind = preparedImage.isRaw ? '無圧縮' : '圧縮済';
-      sendTypeLabel.textContent = `画像・${kind} (${modeTag})`;
-      sendByteSummary.textContent =
-        `${formatBytes(preparedImage.bytes.length)}（${sendPayload.totalFrames.toLocaleString()}枚）`;
     }
 
     isSending = true;
@@ -742,6 +944,9 @@
 
   function stopSending() {
     isSending = false;
+    if (isFullscreenStage) {
+      setFullscreenStage(false);
+    }
     if (sendTimerId !== null) {
       window.clearTimeout(sendTimerId);
       sendTimerId = null;
@@ -753,17 +958,34 @@
   }
 
   // =========================================================================
-  // Receiver Controller
+  // Receiver Controller (Color Grid + Unknown Script)
   // =========================================================================
+  function setRxEngine(engine) {
+    rxEngine = engine === 'glyph' ? 'glyph' : 'color';
+    const isGlyph = rxEngine === 'glyph';
+
+    tabRxColor.classList.toggle('seg-tab--active', !isGlyph);
+    tabRxColor.setAttribute('aria-selected', String(!isGlyph));
+    tabRxGlyph.classList.toggle('seg-tab--active', isGlyph);
+    tabRxGlyph.setAttribute('aria-selected', String(isGlyph));
+
+    rxGlyphControls.hidden = !isGlyph;
+    if (currentScreen === 'receive') {
+      const needRestart = !mediaStream;
+      resetReceiveSession();
+      if (needRestart) startReceiverCamera();
+    }
+  }
+
   function setReceiveBadge(state, label) {
     receiveStateBadge.className = `state-badge state-badge--${state}`;
     receiveStateBadge.textContent = label;
   }
 
-  function frameToBucketIndex(frameIndex) {
+  function unitToBucketIndex(unitIdx) {
     return Math.min(
       BUCKET_MAP_COUNT - 1,
-      Math.floor((frameIndex * BUCKET_MAP_COUNT) / activeTotalFrames)
+      Math.floor((unitIdx * BUCKET_MAP_COUNT) / activeTotalUnits)
     );
   }
 
@@ -775,10 +997,10 @@
       if (got > 0) return 'frame-dot frame-dot--partial';
       return 'frame-dot';
     }
-    return receivedFrames.has(dotIdx) ? 'frame-dot frame-dot--ok' : 'frame-dot';
+    return receivedUnits.has(dotIdx) ? 'frame-dot frame-dot--ok' : 'frame-dot';
   }
 
-  function rebuildFrameMap(totalFrames) {
+  function rebuildFrameMap(totalUnits) {
     receiveFrameMap.innerHTML = '';
     receiveFrameMap.className = 'frame-map';
     frameDotElements = [];
@@ -787,14 +1009,14 @@
     bucketReceivedCounts = null;
     bucketTotals = null;
 
-    if (totalFrames <= 0) return;
+    if (totalUnits <= 0) return;
 
-    if (totalFrames > BUCKET_MAP_THRESHOLD) {
+    if (totalUnits > BUCKET_MAP_THRESHOLD) {
       frameMapBucketMode = true;
       bucketReceivedCounts = new Uint16Array(BUCKET_MAP_COUNT);
       bucketTotals = new Uint16Array(BUCKET_MAP_COUNT);
-      for (let i = 0; i < totalFrames; i++) {
-        const b = Math.min(BUCKET_MAP_COUNT - 1, Math.floor((i * BUCKET_MAP_COUNT) / totalFrames));
+      for (let i = 0; i < totalUnits; i++) {
+        const b = Math.min(BUCKET_MAP_COUNT - 1, Math.floor((i * BUCKET_MAP_COUNT) / totalUnits));
         bucketTotals[b]++;
       }
       receiveFrameMap.classList.add('frame-map--dense');
@@ -810,17 +1032,17 @@
       return;
     }
 
-    if (totalFrames > 300) {
+    if (totalUnits > 300) {
       receiveFrameMap.classList.add('frame-map--ultra');
-    } else if (totalFrames > 100) {
+    } else if (totalUnits > 100) {
       receiveFrameMap.classList.add('frame-map--dense');
     }
 
     const frag = document.createDocumentFragment();
-    for (let i = 0; i < totalFrames; i++) {
+    for (let i = 0; i < totalUnits; i++) {
       const dot = document.createElement('span');
       dot.className = 'frame-dot';
-      dot.title = `フレーム ${i + 1}`;
+      dot.title = `ブロック ${i + 1}`;
       frameDotElements.push(dot);
       frag.appendChild(dot);
     }
@@ -828,40 +1050,47 @@
   }
 
   function updateMissingFramesUI() {
-    if (activeTotalFrames <= 1) {
+    if (activeTotalUnits <= 1) {
       receiveMissingRow.hidden = true;
       return;
     }
-    const missingCount = activeTotalFrames - receivedFrames.size;
+    const missingCount = activeTotalUnits - receivedUnits.size;
     if (missingCount > 0 && missingCount <= 12) {
       const missingNums = [];
-      for (let i = 0; i < activeTotalFrames; i++) {
-        if (!receivedFrames.has(i)) missingNums.push(`#${i + 1}`);
+      for (let i = 0; i < activeTotalUnits; i++) {
+        if (!receivedUnits.has(i)) missingNums.push(`#${i + 1}`);
       }
-      receiveMissingRow.textContent = `未受信（残り${missingCount}枚）: ${missingNums.join(', ')}`;
+      const unitLabel = rxEngine === 'glyph' && rxGlyphMeta && rxGlyphMeta.blocksPerShapeFrame > 1
+        ? 'ブロック'
+        : '枚';
+      receiveMissingRow.textContent = `未受信（残り${missingCount}${unitLabel}）: ${missingNums.join(', ')}`;
       receiveMissingRow.hidden = false;
     } else {
       receiveMissingRow.hidden = true;
     }
   }
 
-  function updateReceiveProgressUI(justReceivedIdx, isNewFrame) {
-    if (activeTotalFrames <= 0) {
+  function updateReceiveProgressUI(justReceivedIdx, isNewUnit) {
+    if (activeTotalUnits <= 0) {
       receiveProgressText.textContent = '0 / -- フレーム';
       receiveProgressFill.style.width = '0%';
       receiveMissingRow.hidden = true;
       return;
     }
 
-    const got = receivedFrames.size;
-    const pct = Math.round((got / activeTotalFrames) * 100);
+    const got = receivedUnits.size;
+    const pct = Math.min(100, Math.round((got / activeTotalUnits) * 100));
+    const unitName =
+      rxEngine === 'glyph' && rxGlyphMeta && rxGlyphMeta.blocksPerShapeFrame > 1
+        ? 'ブロック'
+        : 'フレーム';
     receiveProgressText.textContent =
-      `${got.toLocaleString()} / ${activeTotalFrames.toLocaleString()} フレーム (${pct}%)`;
+      `${got.toLocaleString()} / ${activeTotalUnits.toLocaleString()} ${unitName} (${pct}%)`;
     receiveProgressFill.style.width = `${pct}%`;
 
     if (frameDotElements.length > 0 && justReceivedIdx >= 0) {
-      const dotIdx = frameMapBucketMode ? frameToBucketIndex(justReceivedIdx) : justReceivedIdx;
-      if (frameMapBucketMode && isNewFrame) {
+      const dotIdx = frameMapBucketMode ? unitToBucketIndex(justReceivedIdx) : justReceivedIdx;
+      if (frameMapBucketMode && isNewUnit) {
         bucketReceivedCounts[dotIdx]++;
       }
       if (lastHighlightedDotIdx >= 0 && lastHighlightedDotIdx < frameDotElements.length) {
@@ -876,14 +1105,35 @@
     updateMissingFramesUI();
   }
 
+  function updateRxGlyphParamPill() {
+    if (rxGlyphMeta) {
+      const colorText = rxGlyphColorFallback && rxGlyphMeta.colorCount > 0
+        ? '色低信頼→形のみ'
+        : glyphColorLabel(rxGlyphMeta.colorCount);
+      rxGlyphParamPill.textContent = `${rxGlyphMeta.gridSize}×${rxGlyphMeta.gridSize}・${colorText}`;
+    } else if (rxGlyphManualSize) {
+      rxGlyphParamPill.textContent = `手動 ${rxGlyphManualSize}×${rxGlyphManualSize}`;
+    } else {
+      rxGlyphParamPill.textContent = '先頭フレーム待機';
+    }
+  }
+
   function resetReceiveSession() {
     activeSessionId = null;
     activePayloadType = null;
-    activeTotalFrames = 0;
+    activeTotalUnits = 0;
     activeGridSize = null;
     activeColorCount = null;
     lockedHint = null;
-    receivedFrames.clear();
+    rxGlyphMeta = null;
+    rxGlyphHintRot = null;
+    rxGlyphLastErasures = 0;
+    rxGlyphTotalErasures = 0;
+    rxGlyphColorBoosts = 0;
+    rxGlyphColorFallback = false;
+    rxGlyphLastFrameSize = null;
+
+    receivedUnits.clear();
     receivedUniqueBytes = 0;
     sessionStartTime = 0;
     frameDotElements = [];
@@ -909,11 +1159,20 @@
     receivedImagePreview.hidden = false;
     receivedImageFallback.hidden = true;
     cameraSection.hidden = false;
-    setReceiveBadge('idle', '探索中');
+    setReceiveBadge('idle', rxEngine === 'glyph' ? '設定待ち' : '探索中');
     receiveProgressText.textContent = '0 / -- フレーム';
     receiveProgressFill.style.width = '0%';
-    receiveDiagText.textContent = '背面カメラでカラーグリッドをスキャン中（16/24/32・4/8色 自動対応）';
-    cameraGuideLabel.textContent = 'グリッド全体が映るように合わせてください';
+    updateRxGlyphParamPill();
+
+    if (rxEngine === 'glyph') {
+      receiveDiagText.textContent =
+        '未知の文字モード: 先頭フレーム(10×10)で自動設定・消失セル: 0個';
+      cameraGuideLabel.textContent = '未知の文字グリッド全体を映してください';
+    } else {
+      receiveDiagText.textContent =
+        '背面カメラでカラーグリッドをスキャン中（16/24/32・4/8色 自動対応）';
+      cameraGuideLabel.textContent = 'グリッド全体が映るように合わせてください';
+    }
     btnCopyText.textContent = 'テキストをコピー';
   }
 
@@ -988,7 +1247,7 @@
     overlayCtx.clearRect(0, 0, cameraOverlay.width, cameraOverlay.height);
   }
 
-  function drawOverlay(analysisW, analysisH, result) {
+  function drawOverlay(analysisW, analysisH, result, isSuccess) {
     const cssW = cameraOverlay.clientWidth;
     const cssH = cameraOverlay.clientHeight;
     if (cssW === 0 || cssH === 0) return;
@@ -1021,7 +1280,7 @@
 
       const boardPts = result.boardCorners.map(mapPt);
       const finderPts = result.corners.map(mapPt);
-      const strokeColor = result.frame ? '#10b981' : '#f59e0b';
+      const strokeColor = isSuccess ? '#10b981' : '#f59e0b';
 
       overlayCtx.beginPath();
       overlayCtx.moveTo(boardPts[0].x, boardPts[0].y);
@@ -1070,7 +1329,8 @@
     overlayCtx.restore();
   }
 
-  function handleDecodedFrame(result, now) {
+  // ----- Color Grid Receiver Handler (existing, unchanged behavior) -----
+  function handleColorGridDecodedFrame(result, now) {
     const frame = result.frame;
     validReadCount++;
     lockedHint = {
@@ -1082,25 +1342,25 @@
     if (
       activeSessionId === null ||
       frame.sessionId !== activeSessionId ||
-      frame.totalFrames !== activeTotalFrames ||
+      frame.totalFrames !== activeTotalUnits ||
       frame.payloadType !== activePayloadType ||
       frame.gridSize !== activeGridSize ||
       frame.colorCount !== activeColorCount
     ) {
       activeSessionId = frame.sessionId;
       activePayloadType = frame.payloadType;
-      activeTotalFrames = frame.totalFrames;
+      activeTotalUnits = frame.totalFrames;
       activeGridSize = frame.gridSize;
       activeColorCount = frame.colorCount;
-      receivedFrames.clear();
+      receivedUnits.clear();
       receivedUniqueBytes = 0;
       sessionStartTime = now;
-      rebuildFrameMap(activeTotalFrames);
+      rebuildFrameMap(activeTotalUnits);
     }
 
-    const isNewFrame = !receivedFrames.has(frame.frameIndex);
+    const isNewFrame = !receivedUnits.has(frame.frameIndex);
     if (isNewFrame) {
-      receivedFrames.set(frame.frameIndex, frame.payload);
+      receivedUnits.set(frame.frameIndex, frame.payload);
       receivedUniqueBytes += frame.payload.length;
     }
 
@@ -1110,23 +1370,171 @@
     setReceiveBadge('receiving', receivingLabel);
     updateReceiveProgressUI(frame.frameIndex, isNewFrame);
 
-    if (receivedFrames.size === activeTotalFrames) {
+    if (receivedUnits.size === activeTotalUnits) {
       if (activePayloadType === 'file') {
-        const assembled = Protocol.assembleFramesToFile(receivedFrames, activeTotalFrames);
+        const assembled = Protocol.assembleFramesToFile(receivedUnits, activeTotalUnits);
         if (assembled && !assembled.error) {
-          completeFileReception(assembled, activeTotalFrames);
+          completeFileReception(assembled, activeTotalUnits);
         } else {
-          receivedFrames.clear();
+          receivedUnits.clear();
           receivedUniqueBytes = 0;
           sessionStartTime = now;
-          rebuildFrameMap(activeTotalFrames);
+          rebuildFrameMap(activeTotalUnits);
           updateReceiveProgressUI(-1, false);
           receiveDiagText.textContent = 'ファイルCRC-32不一致のため再受信しています...';
         }
       } else {
-        const assembled = Protocol.assembleFramesToText(receivedFrames, activeTotalFrames);
+        const assembled = Protocol.assembleFramesToText(receivedUnits, activeTotalUnits);
         if (assembled) {
-          completeTextReception(assembled.text, assembled.totalBytes, activeTotalFrames);
+          completeTextReception(assembled.text, assembled.totalBytes, activeTotalUnits);
+        }
+      }
+    }
+  }
+
+  // ----- Unknown Script (Glyph) Receiver Handler -----
+  function handleGlyphDecodedResult(result, now) {
+    rxGlyphHintRot = result.rotation;
+
+    // 1. Handle Meta Frame (fixed 10x10 monochrome)
+    if (result.meta) {
+      const m = result.meta;
+      validReadCount++;
+      const isNewSession =
+        !rxGlyphMeta ||
+        rxGlyphMeta.sessionId !== m.sessionId ||
+        rxGlyphMeta.gridSize !== m.gridSize ||
+        rxGlyphMeta.colorCount !== m.colorCount ||
+        rxGlyphMeta.totalBlocks !== m.totalBlocks ||
+        rxGlyphMeta.payloadType !== m.payloadType;
+
+      rxGlyphMeta = m;
+      if (isNewSession) {
+        activeSessionId = m.sessionId;
+        activePayloadType = m.payloadType;
+        activeTotalUnits = m.totalBlocks;
+        activeGridSize = m.gridSize;
+        activeColorCount = m.colorCount;
+        receivedUnits.clear();
+        receivedUniqueBytes = 0;
+        rxGlyphColorBoosts = 0;
+        rxGlyphColorFallback = false;
+        sessionStartTime = now;
+        rebuildFrameMap(activeTotalUnits);
+        updateReceiveProgressUI(-1, false);
+      }
+
+      updateRxGlyphParamPill();
+      setReceiveBadge('receiving', `設定受信 (${m.gridSize}×${m.gridSize})`);
+      return;
+    }
+
+    // 2. Handle Data Frame (Shape Layer + optional Color Layer)
+    if (result.shapeFrame) {
+      const sf = result.shapeFrame;
+      validReadCount++;
+
+      // Allow standalone reception if user selected manual gridSize before catching Frame 0
+      const sameSession =
+        activeSessionId === sf.sessionId &&
+        activePayloadType === sf.payloadType &&
+        activeGridSize === sf.gridSize &&
+        activeColorCount === sf.colorCount;
+
+      if (!sameSession) {
+        activeSessionId = sf.sessionId;
+        activePayloadType = sf.payloadType;
+        activeGridSize = sf.gridSize;
+        activeColorCount = sf.colorCount;
+        rxGlyphMeta = {
+          isMeta: false,
+          sessionId: sf.sessionId,
+          payloadType: sf.payloadType,
+          gridSize: sf.gridSize,
+          colorCount: sf.colorCount,
+          totalDataFrames: sf.totalDataFrames,
+          totalBlocks: sf.totalDataFrames * sf.blocksPerShapeFrame,
+          totalDataBytes: 0,
+          blockSize: sf.blockSize,
+          blocksPerShapeFrame: sf.blocksPerShapeFrame,
+        };
+        activeTotalUnits = rxGlyphMeta.totalBlocks;
+        receivedUnits.clear();
+        receivedUniqueBytes = 0;
+        rxGlyphColorBoosts = 0;
+        rxGlyphColorFallback = false;
+        sessionStartTime = now;
+        rebuildFrameMap(activeTotalUnits);
+      }
+
+      // If last frame arrived without Meta Frame, tighten exact totalBlocks count
+      if (sf.frameIndex === sf.totalDataFrames - 1 && rxGlyphMeta && !rxGlyphMeta.isMeta) {
+        const exactBlocks = sf.frameIndex * sf.blocksPerShapeFrame + sf.blocks.length;
+        if (exactBlocks !== activeTotalUnits) {
+          rxGlyphMeta.totalBlocks = exactBlocks;
+          activeTotalUnits = exactBlocks;
+          rebuildFrameMap(activeTotalUnits);
+          // Re-populate dots for already received blocks
+          for (const bIdx of receivedUnits.keys()) {
+            updateReceiveProgressUI(bIdx, true);
+          }
+        }
+      }
+
+      // Store all Shape Layer blocks
+      let lastAddedIdx = -1;
+      for (let i = 0; i < sf.blocks.length; i++) {
+        const blk = sf.blocks[i];
+        const isNew = !receivedUnits.has(blk.blockIndex);
+        if (isNew) {
+          receivedUnits.set(blk.blockIndex, blk.bytes);
+          receivedUniqueBytes += blk.bytes.length;
+        }
+        lastAddedIdx = blk.blockIndex;
+        updateReceiveProgressUI(blk.blockIndex, isNew);
+      }
+
+      // Store optional Color Layer boost block (or record graceful fallback!)
+      if (result.colorBlock) {
+        rxGlyphColorBoosts++;
+        rxGlyphColorFallback = false;
+        const cb = result.colorBlock;
+        const isNew = !receivedUnits.has(cb.blockIndex);
+        if (isNew) {
+          receivedUnits.set(cb.blockIndex, cb.bytes);
+          receivedUniqueBytes += cb.bytes.length;
+        }
+        updateReceiveProgressUI(cb.blockIndex, isNew);
+      } else if (result.colorFallback) {
+        rxGlyphColorFallback = true;
+      }
+
+      updateRxGlyphParamPill();
+      const modeTag = `未知の文字 ${activeGridSize}×${activeGridSize}`;
+      const label = activePayloadType === 'file' ? `画像受信中 (${modeTag})` : `テキスト受信中 (${modeTag})`;
+      setReceiveBadge('receiving', label);
+
+      // Check completion (requires either Meta Frame OR having seen the last data frame so totalBlocks is exact)
+      const knowsExactEnd = rxGlyphMeta && (rxGlyphMeta.isMeta || receivedUnits.has(activeTotalUnits - 1));
+      if (knowsExactEnd && activeTotalUnits > 0 && receivedUnits.size >= activeTotalUnits) {
+        const assembled = Glyph.assembleBlocksToPayload(
+          receivedUnits,
+          activeTotalUnits,
+          activePayloadType
+        );
+        if (activePayloadType === 'file') {
+          if (assembled && !assembled.error) {
+            completeFileReception(assembled, rxGlyphMeta.totalDataFrames);
+          } else {
+            receivedUnits.clear();
+            receivedUniqueBytes = 0;
+            sessionStartTime = now;
+            rebuildFrameMap(activeTotalUnits);
+            updateReceiveProgressUI(-1, false);
+            receiveDiagText.textContent = 'ファイルCRC-32不一致のため再受信しています...';
+          }
+        } else if (assembled) {
+          completeTextReception(assembled.text, assembled.totalBytes, rxGlyphMeta.totalDataFrames);
         }
       }
     }
@@ -1244,7 +1652,8 @@
   function processVideoFrame(now) {
     const vw = cameraVideo.videoWidth;
     const vh = cameraVideo.videoHeight;
-    const scale = Math.min(1, ANALYSIS_MAX_DIM / Math.max(vw, vh));
+    const maxDim = rxEngine === 'glyph' ? ANALYSIS_MAX_DIM_GLYPH : ANALYSIS_MAX_DIM_COLOR;
+    const scale = Math.min(1, maxDim / Math.max(vw, vh));
     const aw = Math.max(160, Math.round(vw * scale));
     const ah = Math.max(120, Math.round(vh * scale));
 
@@ -1255,9 +1664,74 @@
 
     analysisCtx.drawImage(cameraVideo, 0, 0, aw, ah);
     const imgData = analysisCtx.getImageData(0, 0, aw, ah);
-    const result = Vision.analyzeImageRGBA(imgData.data, aw, ah, lockedHint);
 
-    drawOverlay(aw, ah, result);
+    if (rxEngine === 'glyph') {
+      const result = GlyphVision.analyzeGlyphImageRGBA(imgData.data, aw, ah, {
+        manualGridSize: rxGlyphManualSize,
+        lockedMeta: rxGlyphMeta,
+        hintRotation: rxGlyphHintRot,
+      });
+
+      const isSuccess = !!(result.meta || result.shapeFrame);
+      drawOverlay(aw, ah, result, isSuccess);
+
+      if (result.detected) {
+        lastLockTimestamp = now;
+        rxGlyphLastFrameSize = result.gridSize;
+        if (isSuccess) {
+          rxGlyphLastErasures = 0;
+          if (result.meta) {
+            cameraGuideLabel.textContent =
+              `設定フレーム読取OK → ${result.meta.gridSize}×${result.meta.gridSize}・${glyphColorLabel(result.meta.colorCount)}`;
+          } else {
+            const cNote = result.colorBlock
+              ? ' +色OK'
+              : result.colorFallback
+              ? ' (形のみ)'
+              : '';
+            cameraGuideLabel.textContent =
+              `未知の文字 #${result.shapeFrame.frameIndex + 1}/${result.shapeFrame.totalDataFrames} 読取OK${cNote}`;
+          }
+          handleGlyphDecodedResult(result, now);
+        } else {
+          crcMissCount++;
+          rxGlyphLastErasures = result.erasureCount || 0;
+          rxGlyphTotalErasures += rxGlyphLastErasures;
+          if (activeTotalUnits === 0) {
+            setReceiveBadge('locked', `枠検出 (${result.gridSize || '?'}×${result.gridSize || '?'})`);
+          }
+          cameraGuideLabel.textContent =
+            rxGlyphLastErasures > 0
+              ? `グリフ解析中（消失セル: ${rxGlyphLastErasures}個）`
+              : 'グリフ照合中（ブレずに正面で保持）';
+        }
+      } else if (now - lastLockTimestamp > 600) {
+        if (activeTotalUnits === 0) {
+          setReceiveBadge('idle', rxGlyphMeta ? 'データ待ち' : '設定待ち');
+        }
+        cameraGuideLabel.textContent = '未知の文字グリッド全体を映してください';
+      }
+
+      if (!isCompleted) {
+        let speedPart = '';
+        if (sessionStartTime > 0 && receivedUniqueBytes > 0) {
+          const elapsedSec = Math.max(0.5, (now - sessionStartTime) / 1000);
+          speedPart = ` / 実測 ${formatSpeed(receivedUniqueBytes / elapsedSec)}`;
+        }
+        const colorPart = rxGlyphColorFallback
+          ? ' / 色低信頼→形のみ'
+          : rxGlyphColorBoosts > 0
+          ? ` / 色付加:${rxGlyphColorBoosts}`
+          : '';
+        receiveDiagText.textContent =
+          `読取:${validReadCount} / 消失セル:${rxGlyphLastErasures}個(累計${rxGlyphTotalErasures})${colorPart}${speedPart}`;
+      }
+      return;
+    }
+
+    // Existing Color Grid Receiver Pipeline (100% preserved)
+    const result = Vision.analyzeImageRGBA(imgData.data, aw, ah, lockedHint);
+    drawOverlay(aw, ah, result, !!result.frame);
 
     if (result.detected) {
       lastLockTimestamp = now;
@@ -1265,16 +1739,16 @@
         const typeTag = result.frame.payloadType === 'file' ? '画像' : 'テキスト';
         cameraGuideLabel.textContent =
           `${typeTag} #${result.frame.frameIndex + 1} / ${result.frame.totalFrames} (${result.gridSize}×${result.gridSize}・${result.colorCount}色)`;
-        handleDecodedFrame(result, now);
+        handleColorGridDecodedFrame(result, now);
       } else {
         crcMissCount++;
-        if (activeTotalFrames === 0) {
+        if (activeTotalUnits === 0) {
           setReceiveBadge('locked', `位置検出 (${result.gridSize || '?'}×${result.gridSize || '?'})`);
         }
         cameraGuideLabel.textContent = 'グリッド検出・色解析中（ブレずに保持）';
       }
     } else if (now - lastLockTimestamp > 600) {
-      if (activeTotalFrames === 0) {
+      if (activeTotalUnits === 0) {
         setReceiveBadge('idle', '探索中');
       }
       cameraGuideLabel.textContent = 'グリッド全体が映るように合わせてください';
@@ -1374,6 +1848,9 @@
   btnSendBack.addEventListener('click', () => showScreen('home'));
   btnReceiveBack.addEventListener('click', () => showScreen('home'));
 
+  tabEngineColor.addEventListener('click', () => setSendEngine('color'));
+  tabEngineGlyph.addEventListener('click', () => setSendEngine('glyph'));
+
   tabSendText.addEventListener('click', () => setSendMode('text'));
   tabSendImage.addEventListener('click', () => setSendMode('image'));
 
@@ -1420,6 +1897,14 @@
     btn.addEventListener('click', () => setSendColorCount(Number(btn.dataset.colorCount)));
   });
 
+  glyphSizeButtons.forEach((btn) => {
+    btn.addEventListener('click', () => setSendGlyphSize(Number(btn.dataset.glyphSize)));
+  });
+
+  glyphColorButtons.forEach((btn) => {
+    btn.addEventListener('click', () => setSendGlyphColor(Number(btn.dataset.glyphColor)));
+  });
+
   sendIntervalRange.addEventListener('input', (e) => setSendInterval(Number(e.target.value)));
   sendLiveIntervalRange.addEventListener('input', (e) => setSendInterval(Number(e.target.value)));
 
@@ -1433,7 +1918,17 @@
   sendSeekRange.addEventListener('input', (e) => jumpToSendFrame(Number(e.target.value)));
 
   btnStartSend.addEventListener('click', startSending);
+  btnToggleFullscreen.addEventListener('click', () => setFullscreenStage(!isFullscreenStage));
   btnStopSend.addEventListener('click', stopSending);
+
+  tabRxColor.addEventListener('click', () => setRxEngine('color'));
+  tabRxGlyph.addEventListener('click', () => setRxEngine('glyph'));
+
+  rxGlyphSizeSelect.addEventListener('change', (e) => {
+    const val = e.target.value;
+    rxGlyphManualSize = val === 'auto' ? null : Number(val);
+    updateRxGlyphParamPill();
+  });
 
   btnRetryCamera.addEventListener('click', startReceiverCamera);
   btnReceiveReset.addEventListener('click', () => {
@@ -1451,11 +1946,15 @@
     startReceiverCamera();
   });
 
-  // Initialize defaults
+  // Initialize defaults (Color Grid mode default, preserving existing behavior)
+  setSendEngine('color');
   setSendMode('text');
   setSendGridSize(16);
   setSendColorCount(4);
+  setSendGlyphSize(10);
+  setSendGlyphColor(0);
   setSendInterval(300);
+  setRxEngine('color');
   updateGrayscaleOptionState();
   updateSendMeta();
 })();
