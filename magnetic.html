@@ -117,8 +117,10 @@ function push(v) {
   rxValue.textContent = v.toFixed(2) + " " + unit;
 }
 
+let eventCount = 0;
 function onOrientation(e) {
   if (e.alpha == null) return;
+  eventCount++;
   if (lastAlpha != null) {
     let d = e.alpha - lastAlpha;
     if (d > 180) d -= 360; if (d < -180) d += 360;
@@ -156,8 +158,14 @@ async function startOrientation(why) {
     try { await DeviceOrientationEvent.requestPermission(); } catch (e) {}
   }
   unit = "°（方位角）";
+  window.addEventListener("deviceorientationabsolute", onOrientation);
   window.addEventListener("deviceorientation", onOrientation);
   rxMode.textContent = why + " → 方位角 alpha で代用中";
+  setTimeout(() => {
+    if (eventCount === 0) {
+      rxMode.textContent = "⚠️ センサーのイベントが来ていません。Chromeで直接開く／サイト設定でモーションセンサーを許可してください（アプリ内ブラウザでは読めないことがあります）";
+    }
+  }, 3000);
 }
 
 /* ---------- グラフと判定 ---------- */
