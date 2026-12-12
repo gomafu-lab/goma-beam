@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ごま磁気テスト</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; line-height: 1.6; }
+  h1 { font-size: 1.4rem; margin: 0 0 4px; }
+  h2 { font-size: 1.1rem; margin: 0 0 8px; }
+  section { border: 1px solid #8886; border-radius: 12px; padding: 14px; margin: 14px 0; }
+  button { font-size: 1rem; padding: 10px 18px; border-radius: 10px; border: 1px solid #8888;
+           background: #4a7; color: #fff; }
+  button.off { background: #888; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0; }
+  .chip { padding: 6px 12px; border-radius: 999px; background: transparent; color: inherit; }
+  .chip.sel { background: #4a7; color: #fff; border-color: #4a7; }
+  .big { font-size: 2rem; font-variant-numeric: tabular-nums; }
+  .note { font-size: .88rem; opacity: .8; }
+  canvas { width: 100%; height: 180px; display: block; background: #8881; border-radius: 8px; }
+  #verdict { font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>🦭 ごま磁気テスト</h1>
+<p class="note">スピーカーの超低周波でコイルの磁場を揺らし、もう1台の磁気センサーで拾えるかの検証。
+2台ともこのページを開き、片方で送信、もう片方で受信を押してください。</p>
+
+<section>
+  <h2>送信側</h2>
+  <div class="row"><button id="txBtn">送信開始</button><span id="txState">停止中</span></div>
+  <div class="row" id="txFreq"></div>
+  <div class="row" id="txWave"></div>
+  <p class="note">スマホの音量を最大に。スピーカー（多くは下部）を受信側にくっつけてください。
+  反応がなければ向きを90°ずつ回す・背面同士にする、も試す価値あり。squareはカチッと鳴ることがあるので、まずsineで。</p>
+</section>
+
+<section>
+  <h2>受信側</h2>
+  <div class="row"><button id="rxBtn">受信開始</button><span id="rxMode">停止中</span></div>
+  <div class="row"><span>送信周波数に合わせる:</span><span id="rxFreq"></span></div>
+  <div class="big" id="rxValue">--</div>
+  <canvas id="graph" width="800" height="360"></canvas>
+  <p id="stats" class="note">直近12秒で、送信周波数と同じ周期の揺れの大きさを推定します。</p>
+  <p id="verdict"></p>
+  <p class="note">机に置いて静止させてください。まず送信OFFで10秒ほど基準を取り、
+  次に送信ONで近づけると、揺れの振幅と「比」が上がるかで判定できます。</p>
+</section>
+
+<script>
+"use strict";
+const FREQS = [0.5, 1, 2, 5, 10, 20];
+let txFreq = 2, rxFreq = 2, txWave = "sine";
+
+function chips(el, items, get, set, label) {
+  el.innerHTML = "";
+  items.forEach(v => {
+    const b = document.createElement("button");
+    b.className = "chip" + (get() === v ? " sel" : "");
+    b.textContent = label(v);
+    b.onclick = () => { set(v); chips(el, items, get, set, label); };
+    el.appendChild(b);
+  });
+}
+
+/* ---------- 送信 ---------- */
+let audio = null, osc = null, gain = null;
+const txBtn = document.getElementById("txBtn"), txState = document.getElementById("txState");
+function drawTx() {
+  chips(document.getElementById("txFreq"), FREQS, () => txFreq,
+        v => { txFreq = v; if (osc) osc.frequency.setTargetAtTime(v, audio.currentTime, 0.05); },
+        v => v + " Hz");
+  chips(document.getElementById("txWave"), ["sine", "square"], () => txWave,
+        v => { txWave = v; if (osc) osc.type = v; }, v => v);
+}
+drawTx();
+
+txBtn.onclick = async () => {
+  if (osc) {
+    const t = audio.currentTime;
+    gain.gain.setTargetAtTime(0, t, 0.1);
+    const o = osc; osc = null;
+    setTimeout(() => o.stop(), 400);
+    txBtn.textContent = "送信開始"; txBtn.classList.remove("off");
+    txState.textContent = "停止中";
+    return;
+  }
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  await audio.resume();
+  osc = audio.createOscillator(); osc.type = txWave; osc.frequency.value = txFreq;
+  gain = audio.createGain(); gain.gain.value = 0;
+  osc.connect(gain).connect(audio.destination); osc.start();
+  gain.gain.setTargetAtTime(1.0, audio.currentTime, 0.15); // クリック音防止のフェードイン
+  txBtn.textContent = "送信停止"; txBtn.classList.add("off");
+  txState.textContent = "送信中（音量最大で）";
+  try { await navigator.wakeLock.request("screen"); } catch (e) {}
+};
+
+/* ---------- 受信 ---------- */
+const rxBtn = document.getElementById("rxBtn"), rxMode = document.getElementById("rxMode");
+const rxValue = document.getElementById("rxValue"), stats = document.getElementById("stats");
+const verdict = document.getElementById("verdict");
+let samples = [];        // {t: 秒, v: 値}
+let rxRunning = false, sensor = null, lastAlpha = null, alphaUnwrapped = 0;
+let unit = "";
+
+function drawRx() {
+  chips(document.getElementById("rxFreq"), FREQS, () => rxFreq, v => { rxFreq = v; }, v => v + " Hz");
+}
+drawRx();
+
+function push(v) {
+  const t = performance.now() / 1000;
+  samples.push({ t, v });
+  while (samples.length && samples[0].t < t - 20) samples.shift();
+  rxValue.textContent = v.toFixed(2) + " " + unit;
+}
+
+function onOrientation(e) {
+  if (e.alpha == null) return;
+  if (lastAlpha != null) {
+    let d = e.alpha - lastAlpha;
+    if (d > 180) d -= 360; if (d < -180) d += 360;
+    alphaUnwrapped += d;
+  }
+  lastAlpha = e.alpha;
+  push(alphaUnwrapped);
+}
+
+rxBtn.onclick = async () => {
+  if (rxRunning) { location.reload(); return; }
+  rxRunning = true; samples = [];
+  rxBtn.textContent = "受信停止（再読込）"; rxBtn.classList.add("off");
+  try { await navigator.wakeLock.request("screen"); } catch (e) {}
+
+  if ("Magnetometer" in window) {
+    try {
+      sensor = new Magnetometer({ frequency: 60 });
+      sensor.addEventListener("reading", () => {
+        unit = "μT";
+        push(Math.hypot(sensor.x, sensor.y, sensor.z));
+      });
+      sensor.addEventListener("error", ev => startOrientation("Magnetometerエラー: " + ev.error.name));
+      sensor.start();
+      rxMode.textContent = "Magnetometer API で受信中";
+      return;
+    } catch (e) { /* fall through */ }
+  }
+  startOrientation("Magnetometer API なし");
+};
+
+async function startOrientation(why) {
+  if (typeof DeviceOrientationEvent !== "undefined" &&
+      typeof DeviceOrientationEvent.requestPermission === "function") {
+    try { await DeviceOrientationEvent.requestPermission(); } catch (e) {}
+  }
+  unit = "°（方位角）";
+  window.addEventListener("deviceorientation", onOrientation);
+  rxMode.textContent = why + " → 方位角 alpha で代用中";
+}
+
+/* ---------- グラフと判定 ---------- */
+// 直近12秒を sin/cos に最小二乗フィットして、その周波数の振幅を推定
+function amplitudeAt(f, win) {
+  if (win.length < 20) return null;
+  const mean = win.reduce((s, p) => s + p.v, 0) / win.length;
+  let ss = 0, cc = 0, sc = 0, ys = 0, yc = 0;
+  for (const p of win) {
+    const s = Math.sin(2 * Math.PI * f * p.t), c = Math.cos(2 * Math.PI * f * p.t);
+    const y = p.v - mean;
+    ss += s * s; cc += c * c; sc += s * c; ys += y * s; yc += y * c;
+  }
+  const det = ss * cc - sc * sc;
+  if (Math.abs(det) < 1e-9) return null;
+  const a = (ys * cc - yc * sc) / det, b = (yc * ss - ys * sc) / det;
+  return Math.hypot(a, b);
+}
+
+const ctx = document.getElementById("graph").getContext("2d");
+setInterval(() => {
+  if (!rxRunning || samples.length < 2) return;
+  const now = performance.now() / 1000;
+  const win = samples.filter(p => p.t > now - 15);
+  if (win.length < 2) return;
+  const mean = win.reduce((s, p) => s + p.v, 0) / win.length;
+  let lo = Infinity, hi = -Infinity;
+  win.forEach(p => { lo = Math.min(lo, p.v - mean); hi = Math.max(hi, p.v - mean); });
+  const span = Math.max(hi - lo, 0.1);
+  ctx.clearRect(0, 0, 800, 360);
+  ctx.strokeStyle = "#888"; ctx.beginPath();
+  ctx.moveTo(0, 180); ctx.lineTo(800, 180); ctx.stroke();
+  ctx.strokeStyle = "#2a7"; ctx.lineWidth = 3; ctx.beginPath();
+  win.forEach((p, i) => {
+    const x = 800 * (1 - (now - p.t) / 15);
+    const y = 180 - (p.v - mean) / span * 320;
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.stroke(); ctx.lineWidth = 1;
+
+  const win12 = samples.filter(p => p.t > now - 12);
+  const amp = amplitudeAt(rxFreq, win12);
+  const noise = amplitudeAt(rxFreq * 1.37 + 0.13, win12); // 近くの無関係な周波数と比較
+  if (amp != null && noise != null) {
+    const ratio = amp / Math.max(noise, 1e-6);
+    stats.textContent = rxFreq + " Hz の揺れ振幅 ≈ " + amp.toFixed(3) + " " + unit +
+      " ／ 比較周波数 ≈ " + noise.toFixed(3) + " ／ 比 " + ratio.toFixed(1) + " 倍" +
+      "（サンプル " + win12.length + " 点）";
+    verdict.textContent = ratio > 3
+      ? "🎯 送信周波数の揺れが見えています。距離を離して限界を探ってみてください。"
+      : "まだはっきりしません。くっつける・向きを変える・周波数を変える、を試してみてください。";
+  }
+}, 250);
+</script>
+</body>
+</html>
